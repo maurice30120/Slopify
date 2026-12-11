@@ -9,6 +9,7 @@ import type { TaskAgentContext } from '@slopify/execution';
 import { SbxPreflight } from './sbxPreflight.js';
 import { codexAdapter } from '@slopify/agent-codex';
 import { createPiTaskAdapter } from '@slopify/agent-pi';
+import { createVibeTaskAdapter } from '@slopify/agent-vibe';
 
 
 
@@ -27,7 +28,7 @@ export class DockerTaskExecutor implements TaskExecutor {
   constructor(options: DockerTaskExecutorOptions = {}) {
     this.executor = options.executor ?? createNodeSubprocessExecutor();
     if (options.pool) this.pool = new TaskWorkerPool(this.executor,options.pool,options.onWorkers);
-    this.adapters = new Map([...(options.adapters ?? []), codexAdapter, createPiTaskAdapter()].map(a => [a.agent,a]));
+    this.adapters = new Map([...(options.adapters ?? []), codexAdapter, createPiTaskAdapter(), createVibeTaskAdapter()].map(a => [a.agent,a]));
   }
 /** Coordonne cette étape du cycle de vie du pipeline, en préservant l'état durable et les erreurs observables. */
   async prepareRun(request: {runId:string;workspacePath:string;signal?:AbortSignal}):Promise<void> {

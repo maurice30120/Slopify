@@ -26,6 +26,7 @@
     "@slopify/git": "file:../git",
     "@slopify/agent-codex": "file:../agent-codex",
     "@slopify/agent-pi": "file:../agent-pi",
+    "@slopify/agent-vibe": "file:../agent-vibe",
     "@slopify/execution-local": "file:../execution-local"
   }
 }
