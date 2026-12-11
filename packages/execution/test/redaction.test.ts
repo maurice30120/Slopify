@@ -57,7 +57,7 @@ test('a streamed evidence log is redacted before it reaches the file', async t =
   const root = await mkdtemp(path.join(tmpdir(), 'slopify-redaction-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const file = path.join(root, 'stdout.log');
-  const writer = createEvidenceWriter(file, true);
+  const writer = createEvidenceWriter(file);
   // Le flux arrive par morceaux : la moitié d'un secret ne suffit pas à le reconnaître, donc la
   // ligne incomplète attend la fin de la ligne avant d'être rédigée puis écrite.
   writer.write('assistant: sk-live-9f8b');
@@ -67,12 +67,16 @@ test('a streamed evidence log is redacted before it reaches the file', async t =
     'assistant: [redacted]\nready\nlast line without newline', 'the split secret never lands on disk');
 });
 
-test('a log outside a Vibe attempt keeps its bytes untouched', async t => {
+test('every evidence log is redacted, whatever the agent that produced it', async t => {
+  // Une seule règle pour les trois runtimes : toute preuve que Slopify écrit est rédigée avant
+  // persistance, sans exception par agent. Aucun appelant ne choisit de garder des octets bruts.
   const root = await mkdtemp(path.join(tmpdir(), 'slopify-redaction-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const file = path.join(root, 'stdout.log');
-  const writer = createEvidenceWriter(file, false);
-  writer.write('partial line sk-live-9f8b7c6d5e4a');
-  assert.equal(await readFile(file, 'utf8'), 'partial line sk-live-9f8b7c6d5e4a', 'no buffering, no rewrite');
+  const writer = createEvidenceWriter(file);
+  writer.write('partial line sk-live-9f8b');
+  writer.write('7c6d5e4a');
   writer.close();
+  assert.equal(await readFile(file, 'utf8'), 'partial line [redacted]',
+    'the last incomplete line is redacted too, before it lands on disk');
 });

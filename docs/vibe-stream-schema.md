@@ -143,7 +143,8 @@ celle qu'annonce `session/CURRENT` ; à défaut, la dernière par ordre de nom.
 
 ## 3. Sous-agents
 
-Trois traces indépendantes, dans cet ordre de confiance :
+Trois traces indépendantes, dont **une seule est une preuve** : la complétude d'une revue se lit
+dans `export.json`, jamais dans le flux. Les deux autres documentent, elles ne prouvent pas.
 
 1. **`export.json.subagents[]`** — `{session_id, parent_session_id, root_session_id, agent_name,
    agent_type, spawn_action_id, spawn_call_id, status, model, usage, cost_usd, steps, journal_dir}`.
@@ -162,8 +163,14 @@ Trois traces indépendantes, dans cet ordre de confiance :
   du flux **ou**, s'il est absent, dans `turn.outcome.output[].text` du journal de session
   (`journalMessage` dans `packages/agent-vibe/src/attempt.ts`). Une preuve finale reste donc
   exploitable quand seuls l'export et le journal sont disponibles.
-- **La complétude de la revue vient de l'export** (`subagents[].agent_name`), le flux n'étant qu'un
-  repli. Une approbation sans les deux axes observés est refusée (`vibe_review_incomplete`).
+- **L'export est consulté à chaque invocation** (`concludedPhase`), jamais seulement après un code
+  de sortie non nul : une issue de plafond écrite avec un exit zéro garde son propre diagnostic et
+  n'est pas un succès. Le code de sortie du processus est conservé tel qu'observé.
+- **La complétude de la revue vient de l'export, et de lui seul** (`subagents[].agent_name`). Le
+  flux n'est jamais un repli : sa forme de sous-agent reste non vérifiée (§3), donc une revue qui
+  ne prouverait ses deux axes que par `agent_result` ou `effect.subagent` serait une
+  auto-déclaration. Une approbation sans les deux axes dans l'export est refusée
+  (`vibe_review_incomplete`), et le cycle ne conserve alors aucune provenance.
 - **Les preuves brutes collectées sont rédigées avant d'être lues** (`redactEvidenceTree`), et les
   preuves normalisées le sont avant écriture : rien dans une preuve de tentative ne dépend d'une
   rédaction à la lecture.

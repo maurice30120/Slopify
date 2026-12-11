@@ -15,7 +15,7 @@ export interface TaskRuntimeConfig extends TaskWorkerPoolConfig {
  * refusée : un plafond mal orthographié ne doit pas laisser croire qu'il s'applique.
  */
 function assertRunBudgets(value: unknown): TaskRunBudgets {
-  if (!record(value)) throw new Error('budgets must be an object with turns, tokens, priceUsd and durationSeconds.');
+  if (!isRecord(value)) throw new Error('budgets must be an object with turns, tokens, priceUsd and durationSeconds.');
   const unknown = Object.keys(value).filter(key => !['turns', 'tokens', 'priceUsd', 'durationSeconds'].includes(key));
   if (unknown.length) throw new Error(`budgets accepts turns, tokens, priceUsd and durationSeconds only; found ${unknown.join(', ')}.`);
   const positiveInteger = (key: string): number | undefined => {
@@ -40,7 +40,8 @@ function assertRunBudgets(value: unknown): TaskRunBudgets {
   };
 }
 
-function record(value: unknown): value is Record<string, unknown> {
+/** Un objet JSON non tableau : la forme attendue du bloc de plafonds. */
+function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 

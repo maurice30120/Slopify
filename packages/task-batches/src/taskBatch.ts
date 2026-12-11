@@ -1252,19 +1252,19 @@ async function readAgentSelection(resultDirectory: string): Promise<TaskAgentSel
   let file: Record<string, unknown> | undefined;
   try {
     const parsed: unknown = JSON.parse(await readFile(path.join(resultDirectory, AGENT_SELECTION_EVIDENCE), 'utf8'));
-    file = record(parsed) ? parsed : undefined;
+    file = isRecord(parsed) ? parsed : undefined;
   } catch { return undefined; }
   const model = typeof file?.model === 'string' && file.model ? file.model : undefined;
+  const requestedModel = typeof file?.requestedModel === 'string' && file.requestedModel ? file.requestedModel : undefined;
   const reasoningEffort = typeof file?.reasoningEffort === 'string' && file.reasoningEffort ? file.reasoningEffort : undefined;
-  if (model === undefined && reasoningEffort === undefined) return undefined;
+  if (model === undefined && requestedModel === undefined && reasoningEffort === undefined) return undefined;
   const source = file?.source === 'export' || file?.source === 'requested' ? file.source : undefined;
-  return { ...(model ? { model } : {}), ...(reasoningEffort ? { reasoningEffort } : {}), ...(source ? { source } : {}) };
+  return { ...(model ? { model } : {}), ...(requestedModel ? { requestedModel } : {}),
+    ...(reasoningEffort ? { reasoningEffort } : {}), ...(source ? { source } : {}) };
 }
 
-/** Point d'entrée record du cycle de vie du pipeline.
- * Garantit un résultat conforme au contrat et signale les entrées ou états qui ne peuvent pas être traités.
- */
-function record(value: unknown): value is Record<string, unknown> {
+/** Un objet JSON non tableau : la forme que doit avoir toute entrée ou configuration inspectée. */
+function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
@@ -1281,7 +1281,7 @@ function nonempty(value: unknown): value is string {
 function validateBatch(input: unknown): TaskBatch {
   const diagnostics: TaskBatchDiagnostic[] = [];
   const report = (code: string, path: string, message: string) => diagnostics.push({ code, path, message });
-  if (!record(input)) {
+  if (!isRecord(input)) {
     throw new TaskBatchValidationError([{ code: 'invalid_batch', path: '$', message: 'Expected a batch object.' }]);
   }
   if (!nonempty(input.specFile)) report('invalid_spec_file', 'specFile', 'Expected a nonempty spec file path.');
@@ -1321,7 +1321,7 @@ function validateBatch(input: unknown): TaskBatch {
   }
   let defaults: BatchTaskDefaults = {};
   if (input.defaults !== undefined) {
-    if (!record(input.defaults)) report('invalid_defaults', 'defaults', 'Expected an object with optional agent, model and effort defaults.');
+    if (!isRecord(input.defaults)) report('invalid_defaults', 'defaults', 'Expected an object with optional agent, model and effort defaults.');
     else {
       const raw = input.defaults;
       if (raw.agent !== undefined && !isTaskAgent(raw.agent)) {
@@ -1347,7 +1347,7 @@ function validateBatch(input: unknown): TaskBatch {
   const ids = new Set<string>();
   for (const [index, task] of input.tasks.entries()) {
     const at = `tasks[${index}]`;
-    if (!record(task)) { report('invalid_task', at, 'Expected a task object.'); continue; }
+    if (!isRecord(task)) { report('invalid_task', at, 'Expected a task object.'); continue; }
     if (!nonempty(task.id)) report('invalid_id', `${at}.id`, 'Expected a nonempty task ID.');
     else if (ids.has(task.id)) report('duplicate_id', `${at}.id`, `Duplicate task ID "${task.id}".`);
     else ids.add(task.id);
@@ -1367,7 +1367,7 @@ function validateBatch(input: unknown): TaskBatch {
     if (!nonempty(task.source)) report('invalid_source', `${at}.source`, 'Expected a nonempty file or issue reference.');
   }
   for (const [index, task] of input.tasks.entries()) {
-    if (!record(task) || !Array.isArray(task.dependsOn)) continue;
+    if (!isRecord(task) || !Array.isArray(task.dependsOn)) continue;
     for (const [dependencyIndex, dependency] of task.dependsOn.entries()) {
       if (!nonempty(dependency)) continue;
       const at = `tasks[${index}].dependsOn[${dependencyIndex}]`;

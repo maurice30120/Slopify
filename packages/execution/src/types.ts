@@ -20,13 +20,17 @@ export interface TaskRunBudgets {
 }
 
 /**
- * Sélection effective du runtime d'un agent, relevée dans ses preuves : la traduction n'est pas
- * injective (deux efforts peuvent viser le même niveau), donc l'état du run nomme ce qui a servi.
+ * Sélection durable d'un agent : ce que ses preuves prouvent, et ce qui n'a été que demandé. La
+ * traduction de l'effort n'est pas injective (deux efforts peuvent viser le même niveau), donc
+ * l'état du run nomme ce qui a servi — et nomme séparément l'alias demandé quand aucune preuve ne
+ * l'imprime, plutôt que de le présenter comme observé.
  */
 export interface TaskAgentSelection {
-  /** Alias de modèle effectivement utilisé. */
+  /** Alias de modèle réellement utilisé, tel que les preuves de l'agent le nomment. */
   model?: string;
-  /** Niveau de raisonnement effectivement appliqué. */
+  /** Alias passé à l'agent quand ses preuves ne nomment aucun modèle : demandé, jamais observé. */
+  requestedModel?: string;
+  /** Niveau de raisonnement effectivement appliqué, tel que les preuves l'enregistrent. */
   reasoningEffort?: string;
   /** Provenance du niveau de raisonnement : observé dans les exports, ou la valeur demandée à l'invocation. */
   source?: 'export' | 'requested';

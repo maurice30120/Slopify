@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { chmod, mkdir, readFile, readdir } from 'node:fs/promises';
+import { chmod, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import * as path from 'node:path';
 import { AGENT_SELECTION_EVIDENCE, agentOutcomeDiagnostics } from '@slopify/execution';
 import type { TaskDiagnostic, TaskEffort, TaskRunBudgets } from '@slopify/execution';
-import { appendWorkflowEvent, REVIEW_EVIDENCE, writeEvidenceFile, writeSessionEvidence } from './evidence.js';
+import { appendWorkflowEvent, redactEvidenceTree, REVIEW_EVIDENCE, writeEvidenceFile, writeSessionEvidence } from './evidence.js';
 import type { EvidenceSubagent, PhaseEvidence } from './evidence.js';
 
 /** Les deux axes de la revue indépendante, déclarés comme deux sous-agents distincts. */
@@ -47,11 +47,20 @@ export interface PhaseResult {
   diagnostics: TaskDiagnostic[];
 }
 
-/** Une invocation headless observée : son issue, son flux brut et son dernier message assistant. */
-export interface PhaseOutcome extends PhaseResult {
+/**
+ * Ce qu'une invocation publie hors de son export : son dernier message assistant, et le flux brut
+ * qui le portait. Un seul type pour toute la tentative, plutôt qu'une paire anonyme par site.
+ */
+export interface PhaseTrace {
   message: string;
   stream: string;
 }
+
+/** Trace d'une phase qui n'a rien publié : elle a échoué avant le premier message. */
+export const NO_TRACE: PhaseTrace = { message: '', stream: '' };
+
+/** Une invocation headless observée : son issue et la trace qu'elle a publiée. */
+export interface PhaseOutcome extends PhaseResult, PhaseTrace {}
 
 /** La tentative observée par les phases : texte approuvé, bases Git et identité durable. */
 export interface VibeAttemptTask {
@@ -114,7 +123,8 @@ interface ReviewCycle {
   cycle: number;
   reviewerSessionId?: string;
   axes: Record<ReviewAxis, boolean>;
-  axesSource?: 'export' | 'stream';
+  /** Provenance de la complétude : l'export de session, jamais le flux. */
+  axesSource?: 'export';
   adjudication: 'approved' | 'rejected' | 'invalid' | 'incomplete';
   reason?: string;
 }
@@ -193,13 +203,13 @@ async function implement(task: VibeAttemptTask, environment: VibeAttemptEnvironm
     // Le retour de revue est le seul prompt de la correction : la conversation porte déjà le ticket.
     const relative = `correction-${phase}.txt`;
     const published = await environment.publish(new Map([[relative, correctionPrompt(task, environment, rejection)]]));
-    if (published) return { ...published, message: '', stream: '' };
+    if (published) return { ...published, ...NO_TRACE };
     promptFile = path.join(environment.paths.config, relative);
   }
   const args = ['--prompt-file', promptFile,
     '--system-prompt-file', path.join(environment.paths.config, IMPLEMENTER_PROMPT),
     '--output', 'streaming', '--output-dir', path.join(environment.paths.output, name),
-    '--workdir', environment.paths.workspace,
+    '--workdir', environment.paths.workspace, ...materialArgs(environment, 'implement'),
     // `--thinking` n'est appliqué qu'à une session neuve : une correction reprend la conversation
     // ouverte au niveau de la tâche, et l'effort reste donc figé pour toute la tentative.
     ...thinkingArgs(task, rejection === undefined), ...modelArgs(task, rejection === undefined),
@@ -248,7 +258,8 @@ async function review(task: VibeAttemptTask, environment: VibeAttemptEnvironment
     '--output', 'streaming', '--output-dir', path.join(environment.paths.output, name),
     // Une revue ouvre une session neuve à chaque cycle : le niveau de la tâche s'y applique, et
     // les plafonds du run la bornent comme l'implémentation.
-    '--workdir', environment.paths.workspace, ...thinkingArgs(task, true), ...modelArgs(task, true),
+    '--workdir', environment.paths.workspace, ...materialArgs(environment, 'review'),
+    ...thinkingArgs(task, true), ...modelArgs(task, true),
     ...budgetArgs(task.budgets),
     '--auto-approve', '--trust'];
   const collected = await environment.runPhase(name, args);
@@ -262,7 +273,7 @@ async function review(task: VibeAttemptTask, environment: VibeAttemptEnvironment
       adjudication: value.adjudication });
     return value;
   };
-  const completeness = observedAxes(observed.export, collected.stream);
+  const completeness = observedAxes(observed.export);
   const observedCycle: ReviewCycle = { cycle, reviewerSessionId: observed.sessionId, axes: completeness.axes,
     axesSource: completeness.source, adjudication: 'invalid' };
   // Une revue qui partage l'identité de l'implémenteur n'est pas indépendante : rien ne l'accepte.
@@ -285,7 +296,7 @@ async function review(task: VibeAttemptTask, environment: VibeAttemptEnvironment
   // Une approbation sans les deux axes réellement exécutés est refusée, distinctement d'un rejet.
   if (completeness.source === undefined) {
     return { result: phaseFailure('vibe_review_incomplete',
-      `The independent review approved the work without both axes: observed ${JSON.stringify(completeness.axes)} in the session export and the stream, which proves neither Standards nor Spec ran.`,
+      `The independent review approved the work without both axes: its session export names ${JSON.stringify(completeness.axes)}, so neither Standards nor Spec is proven to have run. A stream entry is no proof: its subagent shape is unverified.`,
       collected.report, observed.exportPath),
     cycle: await adjudicated({ ...observedCycle, adjudication: 'incomplete', reason: 'both axes are not observed' }) };
   }
@@ -299,7 +310,7 @@ async function exported(resultDirectory: string, name: string): Promise<{
   const exportPath = path.join(directory, 'export.json');
   let file: Record<string, unknown> | undefined;
   try {
-    file = record(JSON.parse(await readFile(exportPath, 'utf8')));
+    file = asRecord(JSON.parse(await readFile(exportPath, 'utf8')));
   } catch {
     file = undefined;
   }
@@ -307,51 +318,68 @@ async function exported(resultDirectory: string, name: string): Promise<{
 }
 
 /**
- * Issue d'une invocation non nulle : l'export nomme la cause de l'arrêt, donc chaque plafond et
- * l'annulation gardent leur propre diagnostic plutôt que de se fondre dans un échec ordinaire, et
- * aucun n'est un succès. Les deux transports passent par ici : un run arrêté se lit pareil en
+ * Clôt une invocation : ses preuves brutes sont rédigées puis rendues privées, et son export est
+ * consulté à *chaque* invocation — c'est lui qui nomme l'arrêt, jamais le seul code de sortie.
+ * Chaque plafond et l'annulation gardent donc leur propre diagnostic, et aucun n'est un succès,
+ * même quand Vibe sort à zéro. Les deux transports passent par ici : une phase se lit pareil en
  * sandbox et sur l'hôte.
  */
-export async function stoppedPhase(resultDirectory: string, name: string, exitCode: number, stderr: string,
-  observed: { message: string; stream: string }): Promise<PhaseOutcome> {
+export async function concludedPhase(resultDirectory: string, name: string,
+  run: { exitCode: number; stderr: string; stream: string }): Promise<PhaseOutcome> {
+  // La rédaction précède la lecture des preuves, jamais l'inverse, y compris pour une phase arrêtée.
+  const evidenceDirectory = path.join(resultDirectory, COLLECTED_OUTPUT, name);
+  await redactEvidenceTree(evidenceDirectory);
+  await restrictEvidence(evidenceDirectory);
   const phase = await exported(resultDirectory, name);
+  const trace = phaseTrace(run.stream);
   // Un alias de modèle inconnu est refusé avant tout appel modèle : la cause est nommée, et la
   // liste des alias acceptés est celle que Vibe imprime, jamais une liste inventée par Slopify.
-  const refusal = unknownModelRefusal(stderr);
+  const refusal = unknownModelRefusal(run.stderr);
   if (refusal) {
-    return { exitCode, report: [observed.message, refusal, `Evidence: ${phase.exportPath}`].filter(Boolean).join('\n\n'),
-      diagnostics: [{ code: VIBE_UNKNOWN_MODEL, message: refusal }], message: observed.message, stream: observed.stream };
+    return { exitCode: run.exitCode,
+      report: [trace.message, refusal, `Evidence: ${phase.exportPath}`].filter(Boolean).join('\n\n'),
+      diagnostics: [{ code: VIBE_UNKNOWN_MODEL, message: refusal }], ...trace };
   }
   const outcome = typeof phase.export?.outcome === 'string' ? phase.export.outcome : undefined;
   const limited = outcome === undefined ? undefined : VIBE_OUTCOME_CODES[outcome];
-  const observedFailure = `Vibe exited with code ${exitCode}: ${lastLine(stderr) || 'no failure was written to stderr.'}`
-    + (outcome && outcome !== 'finished' ? ` (exported outcome ${outcome})` : '');
-  const stopped = limited === undefined ? observedFailure
-    : `Vibe ended the run with outcome ${outcome} (exit code ${exitCode}) instead of finishing: the work is `
-      + 'unfinished and the export records the stopped run.';
-  return { exitCode, report: [observed.message, stopped, `Evidence: ${phase.exportPath}`].filter(Boolean).join('\n\n'),
-    diagnostics: [{ code: limited ?? 'vibe_invocation_failed', message: stopped }],
-    message: observed.message, stream: observed.stream };
+  const unfinished = outcome !== undefined && outcome !== 'finished';
+  if (limited === undefined && !unfinished && run.exitCode === 0) {
+    return { exitCode: run.exitCode, report: trace.message, diagnostics: [], ...trace };
+  }
+  const observed = lastLine(run.stderr) || 'the work is unfinished and its export is kept as evidence';
+  const stopped = unfinished
+    ? `Vibe ended the run with outcome ${outcome} (exit code ${run.exitCode}) instead of finishing: ${observed}.`
+    : `Vibe exited with code ${run.exitCode}: ${observed}`;
+  return { exitCode: run.exitCode,
+    report: [trace.message, stopped, `Evidence: ${phase.exportPath}`].filter(Boolean).join('\n\n'),
+    diagnostics: [{ code: limited ?? 'vibe_invocation_failed', message: stopped }], ...trace };
+}
+
+/** Trace d'une invocation, lue dans son flux : le dernier message assistant en est le verdict. */
+export function phaseTrace(stream: string): PhaseTrace {
+  return { message: lastAssistantMessage(stream), stream };
 }
 
 /**
- * Publie la sélection effective de la tentative, relevée dans les exports de la phase : le modèle
- * et le niveau de raisonnement que la session a réellement enregistrés. Le niveau est *lu*, jamais
- * re-déduit de l'effort (la traduction n'est pas injective), et une valeur que l'export ne prouve
- * pas est nommée comme demandée plutôt que présentée comme observée. L'alias passé en `--model`
- * est ainsi durable même quand l'export ne l'imprime pas.
+ * Publie la sélection de la tentative, telle que les exports de la phase la prouvent : `model` et
+ * `reasoningEffort` ne portent que ce que la session a réellement enregistré, le niveau étant *lu*
+ * et jamais re-déduit de l'effort (la traduction n'est pas injective). L'alias passé en `--model`
+ * garde sa place dans les preuves sous `requestedModel` quand l'export ne l'imprime pas : la
+ * valeur demandée reste durable sans jamais être présentée comme observée.
  */
 async function recordSelection(resultDirectory: string, name: string, task: VibeAttemptTask): Promise<void> {
   const observed = await observedSelection(path.join(resultDirectory, COLLECTED_OUTPUT, name));
-  // L'alias demandé complète ce que l'export prouve : la sélection publiée reste nominative même
-  // quand la session n'imprime pas le modèle qu'elle a ouvert, et elle est écrite rédigée.
-  const model = observed.model ?? task.model;
-  const requested = task.effort ? VIBE_THINKING_LEVELS[task.effort] : undefined;
-  const reasoningEffort = observed.reasoningEffort ?? requested;
-  if (model === undefined && reasoningEffort === undefined) return;
-  const selection = { ...(model === undefined ? {} : { model }),
+  const requestedModel = observed.model === undefined ? task.model : undefined;
+  const requestedEffort = task.effort ? VIBE_THINKING_LEVELS[task.effort] : undefined;
+  const observedEffort = observed.reasoningEffort;
+  const reasoningEffort = observedEffort ?? requestedEffort;
+  if (observed.model === undefined && requestedModel === undefined && reasoningEffort === undefined) return;
+  const selection = {
+    ...(observed.model === undefined ? {} : { model: observed.model }),
+    ...(requestedModel === undefined ? {} : { requestedModel }),
     ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
-    source: observed.reasoningEffort === undefined ? 'requested' : 'export' };
+    ...(reasoningEffort === undefined ? {} : { source: observedEffort === undefined ? 'requested' as const : 'export' as const }),
+  };
   await writeEvidenceFile(path.join(resultDirectory, AGENT_SELECTION_EVIDENCE), selection);
 }
 
@@ -362,9 +390,9 @@ async function recordSelection(resultDirectory: string, name: string, task: Vibe
  * traduction n'est pas injective, donc seul ce que la session a enregistré compte.
  */
 async function observedSelection(directory: string): Promise<{ model?: string; reasoningEffort?: string }> {
-  const summary = record(await json(path.join(directory, 'session', 'listing-summary.json')));
-  const metadata = record(summary?.metadata) ?? record(record(summary?.entry)?.metadata);
-  const config = record(record(await json(path.join(directory, 'export.json')))?.config);
+  const summary = asRecord(await json(path.join(directory, 'session', 'listing-summary.json')));
+  const metadata = asRecord(summary?.metadata) ?? asRecord(asRecord(summary?.entry)?.metadata);
+  const config = asRecord(asRecord(await json(path.join(directory, 'export.json')))?.config);
   const model = text(metadata?.active_model) ?? text(config?.active_model);
   return { ...(model === undefined ? {} : { model }), reasoningEffort: text(metadata?.reasoning_effort) };
 }
@@ -401,12 +429,12 @@ function exportedFields(file: Record<string, unknown> | undefined): Partial<Phas
     ...(typeof file.outcome === 'string' ? { outcome: file.outcome } : {}),
     ...(file.stop_reason === null || file.stop_reason === undefined ? {} : { stopReason: file.stop_reason }),
     ...(file.error === null || file.error === undefined ? {} : { error: file.error }),
-    ...(record(file.usage) === undefined ? {} : { usage: file.usage }),
+    ...(asRecord(file.usage) === undefined ? {} : { usage: file.usage }),
     ...(typeof file.cost_usd === 'number' ? { costUsd: file.cost_usd } : {}),
     ...(typeof file.steps === 'number' ? { steps: file.steps } : {}),
     ...(typeof file.started_at === 'string' ? { startedAt: file.started_at } : {}),
     ...(typeof file.ended_at === 'string' ? { endedAt: file.ended_at } : {}),
-    ...(record(file.limits) === undefined ? {} : { limits: file.limits }),
+    ...(asRecord(file.limits) === undefined ? {} : { limits: file.limits }),
   };
 }
 
@@ -415,7 +443,7 @@ function subagentsOf(file: Record<string, unknown> | undefined): EvidenceSubagen
   if (!Array.isArray(file?.subagents)) return [];
   const subagents: EvidenceSubagent[] = [];
   for (const value of file.subagents) {
-    const subagent = record(value);
+    const subagent = asRecord(value);
     if (!subagent) continue;
     subagents.push({
       ...(typeof subagent.agent_name === 'string' ? { agentName: subagent.agent_name } : {}),
@@ -472,7 +500,7 @@ function thinkingArgs(task: VibeAttemptTask, freshSession: boolean): string[] {
  * Alias de modèle demandé par la tâche, passé à chaque session neuve : Vibe n'applique `--model`
  * qu'à l'ouverture d'une session, donc une correction garde celui que sa conversation a démarré
  * avec. Un alias inconnu n'est jamais remplacé par le modèle actif : Vibe sort en erreur et le
- * diagnostic le nomme (voir `stoppedPhase`).
+ * diagnostic le nomme (voir `concludedPhase`).
  */
 function modelArgs(task: VibeAttemptTask, freshSession: boolean): string[] {
   if (!task.model || !freshSession) return [];
@@ -491,6 +519,46 @@ function budgetArgs(budgets: TaskRunBudgets | undefined): string[] {
     ...(budgets.priceUsd === undefined ? [] : ['--max-price', String(budgets.priceUsd)]),
     ...(budgets.durationSeconds === undefined ? [] : ['--time-limit', String(budgets.durationSeconds)]),
   ];
+}
+
+/**
+ * Répertoires qu'une phase peut lire en plus de son clone : le contexte gelé pour toutes, le diff
+ * publié pour la revue, et rien d'autre. Aucune phase ne reçoit le répertoire de sortie de la
+ * tentative : la revue n'atteint donc ni l'export ni le journal de session de l'implémenteur.
+ */
+function materialArgs(environment: VibeAttemptEnvironment, phase: 'implement' | 'review'): string[] {
+  const directories = phase === 'review'
+    ? [environment.paths.context, path.dirname(environment.paths.change)]
+    : [environment.paths.context];
+  return directories.flatMap(directory => ['--add-dir', directory]);
+}
+
+/**
+ * Publie un fichier de matériel de revue en lecture seule : le revieweur le lit, rien ne le
+ * réécrit. La permission est levée avant l'écriture, jamais après : un cycle suivant republie le
+ * diff sur le même chemin.
+ */
+export async function publishReadOnly(file: string, content: string): Promise<void> {
+  await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+  await chmod(file, 0o600).catch(() => undefined);
+  await writeFile(file, content, { mode: 0o600 });
+  await chmod(file, 0o400);
+}
+
+/**
+ * Configuration de session écrite par l'adaptateur, et par lui seul : le plafond de sous-agents de
+ * la revue y est déclaré, parce que Vibe 3.2.3 ne connaît aucune variable d'environnement pour ce
+ * réglage. `agentPaths` nomme les profils revieweurs quand ils vivent hors du VIBE_HOME (mode
+ * local) ; en sandbox ils sont installés dans le home Vibe, donc la liste reste vide.
+ */
+export function vibeSessionConfig(agentPaths: readonly string[] = []): string {
+  return [
+    '# Written by the Slopify Vibe adapter for one attempt only: the user configuration stays',
+    '# authoritative and is never copied, and the independent review delegates one subagent per axis.',
+    `max_subagents = ${REVIEW_AXES.length}`,
+    ...(agentPaths.length === 0 ? [] : [`agent_paths = [${agentPaths.map(agentPath => JSON.stringify(agentPath)).join(', ')}]`]),
+    '',
+  ].join('\n');
 }
 
 /** Section propre à Vibe ajoutée au prompt socle du lot, qui reste écrit par l'exécuteur. */
@@ -630,41 +698,23 @@ async function finish(task: VibeAttemptTask, environment: VibeAttemptEnvironment
   return { ...result, report: report || result.report, diagnostics: result.diagnostics };
 }
 
-/** Axes que l'export de session prouve avoir exécutés, puis le flux en repli ; fail closed sinon. */
-function observedAxes(exported_: Record<string, unknown> | undefined, stream: string):
-  { axes: Record<ReviewAxis, boolean>; source?: 'export' | 'stream' } {
-  const fromExport = new Set<string>();
+/**
+ * Axes que l'export de session prouve avoir exécutés ; fail closed sinon. Le flux n'est jamais
+ * consulté : sa forme de sous-agent n'est vérifiée nulle part (`docs/vibe-stream-schema.md`), donc
+ * une complétude affirmée par le flux ne serait qu'une auto-déclaration.
+ */
+function observedAxes(exported_: Record<string, unknown> | undefined):
+  { axes: Record<ReviewAxis, boolean>; source?: 'export' } {
+  const observed = new Set<string>();
   const subagents = exported_?.subagents;
   if (Array.isArray(subagents)) {
     for (const value of subagents) {
-      const name = axisName(record(value)?.agent_name);
-      if (name) fromExport.add(name);
+      const name = axisName(asRecord(value)?.agent_name);
+      if (name) observed.add(name);
     }
   }
-  const fromStream = streamedAxes(stream);
-  const complete = (names: Set<string>) => REVIEW_AXES.every(axis => names.has(axis));
-  const source = complete(fromExport) ? 'export' as const : complete(fromStream) ? 'stream' as const : undefined;
-  const observed = source === 'export' ? fromExport : source === 'stream' ? fromStream : new Set<string>();
+  const source = REVIEW_AXES.every(axis => observed.has(axis)) ? 'export' as const : undefined;
   return { axes: { standards: observed.has('standards'), spec: observed.has('spec') }, source };
-}
-
-/** Sous-agents nommés par le flux : `agent_result` et `effect` de type `subagent`. */
-function streamedAxes(stream: string): Set<string> {
-  const names = new Set<string>();
-  for (const line of stream.split(/\r?\n/)) {
-    const entry = record(parse(line));
-    if (!entry) continue;
-    if (entry.type === 'agent_result') {
-      const name = axisName(entry.agent_name) ?? axisName(entry.agent_path);
-      if (name) names.add(name);
-    } else if (entry.type === 'effect') {
-      const detail = record(entry.detail);
-      if (detail?.kind !== 'subagent') continue;
-      const name = axisName(detail.agent_name) ?? axisName(record(detail.input)?.agent);
-      if (name) names.add(name);
-    }
-  }
-  return names;
 }
 
 /** Dernier segment d'un nom d'agent, dans la forme que l'export et le flux partagent. */
@@ -683,10 +733,10 @@ function unknownCycle(cycle: number): ReviewCycle {
 export function lastAssistantMessage(stream: string): string {
   let final = '';
   for (const line of stream.split(/\r?\n/)) {
-    const entry = record(parse(line));
+    const entry = asRecord(parse(line));
     if (entry?.type !== 'message' || entry.role !== 'assistant' || !Array.isArray(entry.content)) continue;
     const text = entry.content.map(item => {
-      const part = record(item);
+      const part = asRecord(item);
       return part?.type === 'text' && typeof part.text === 'string' ? part.text : '';
     }).filter(Boolean).join('\n');
     if (text) final = text;
@@ -707,7 +757,7 @@ async function observedMessage(directory: string, collected: PhaseOutcome): Prom
  * repli documenté du flux, pas une seconde source de vérité.
  */
 async function journalMessage(directory: string): Promise<string> {
-  const current = record(await json(path.join(directory, 'session', 'CURRENT')));
+  const current = asRecord(await json(path.join(directory, 'session', 'CURRENT')));
   const announced = typeof current?.generation === 'string' ? [current.generation] : [];
   const generations = path.join(directory, 'session', 'generations');
   let present: string[] = [];
@@ -717,10 +767,10 @@ async function journalMessage(directory: string): Promise<string> {
     present = [];
   }
   for (const generation of [...announced, ...present]) {
-    const checkpoint = record(await json(path.join(generations, generation, 'checkpoint.json')));
-    const output = record(record(checkpoint?.turn)?.outcome)?.output;
+    const checkpoint = asRecord(await json(path.join(generations, generation, 'checkpoint.json')));
+    const output = asRecord(asRecord(checkpoint?.turn)?.outcome)?.output;
     const text = Array.isArray(output)
-      ? output.map(part => record(part)?.text).filter(value => typeof value === 'string').join('\n')
+      ? output.map(part => asRecord(part)?.text).filter(value => typeof value === 'string').join('\n')
       : typeof output === 'string' ? output : '';
     if (text) return text;
   }
@@ -740,9 +790,9 @@ export function failure(code: string, message: string, exitCode = 1): PhaseResul
 }
 
 function phaseFailure(code: string, message: string, report: string, exportPath: string,
-  observed: { message?: string; stream?: string } = {}): PhaseOutcome {
+  trace: PhaseTrace = NO_TRACE): PhaseOutcome {
   return { exitCode: 1, report: [report, message, `Evidence: ${exportPath}`].filter(Boolean).join('\n\n'),
-    diagnostics: [{ code, message }], message: observed.message ?? '', stream: observed.stream ?? '' };
+    diagnostics: [{ code, message }], ...trace };
 }
 
 /** Chaîne TOML : les échappements JSON sont un sous-ensemble valide d'une chaîne TOML de base. */
@@ -762,6 +812,6 @@ function parse(line: string): unknown {
   }
 }
 
-export function record(value: unknown): Record<string, unknown> | undefined {
+export function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 }

@@ -115,14 +115,13 @@ export interface EvidenceWriter {
  * Écriture d'un flux de preuve (`stdout.log`, `stderr.log`) : la rédaction a lieu avant
  * l'écriture, jamais à la lecture. Les morceaux arrivent sans respecter les lignes, donc une ligne
  * incomplète attend la suite — un secret coupé par le flux est ainsi vu en entier — et seule elle
- * est retenue. Sans rédaction, l'écriture est directe : un agent qui n'est pas Vibe garde ses
- * octets d'origine.
+ * est retenue. La règle est la même pour tous les agents : l'appelant ne choisit pas de garder des
+ * octets bruts.
  */
-export function createEvidenceWriter(file: string, redact: boolean): EvidenceWriter {
+export function createEvidenceWriter(file: string): EvidenceWriter {
   const append = (text: string) => {
     if (text) appendFileSync(file, text);
   };
-  if (!redact) return { write: append, close: () => undefined };
   let pending = '';
   return {
     write(chunk) {

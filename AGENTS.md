@@ -21,8 +21,9 @@ Préparer, lancer, suivre et reprendre un lot d'implémentation passe par le gui
 ### Preuves du runtime Vibe
 
 Le format de la sortie en flux et de l'export de Vibe n'est pas documenté dans le paquet installé :
-le schéma relevé, et ce qui reste non vérifié, vivent dans `docs/vibe-stream-schema.md`. Toute
-preuve écrite pour une tentative est rédigée avant persistance (`@slopify/execution`, `redaction.ts`).
+le schéma relevé, et ce qui reste non vérifié, vivent dans `docs/vibe-stream-schema.md`. Toute preuve
+écrite pour une tentative est rédigée avant persistance, pour les trois agents sans exception
+(`@slopify/execution`, `redaction.ts`).
 
 ### Sécurité des tests et smoke tests
 

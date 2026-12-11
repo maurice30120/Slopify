@@ -67,18 +67,24 @@ test('status and report name the model each task used beside its runtime, in tex
   const swapped = task('vibe-swapped', 'succeeded'); swapped.agent = 'vibe'; swapped.model = 'mistral-medium-3.5';
   swapped.attempts.push({ attemptId: 'attempt', taskBaseCommit: 'base', status: 'succeeded', exitCode: 0,
     agentSelection: { model: 'mistral-large-4-0', source: 'export' } });
-  const snapshot = state([pi, codex, vibe, swapped]);
+  // Aucune preuve n'a nommé de modèle : l'alias demandé n'est jamais imprimé comme observé.
+  const requested = task('vibe-requested', 'succeeded'); requested.agent = 'vibe'; requested.model = 'mistral-medium-3.6';
+  requested.attempts.push({ attemptId: 'attempt', taskBaseCommit: 'base', status: 'succeeded', exitCode: 0,
+    agentSelection: { requestedModel: 'mistral-medium-3.6' } });
+  const snapshot = state([pi, codex, vibe, swapped, requested]);
   const report = taskBatchReport(snapshot);
   assert.deepEqual(report.tasks.map(task => task.selection), [
     { runtime: 'pi' },
     { runtime: 'codex', model: 'gpt-6-luna', effort: 'medium' },
     { runtime: 'vibe', model: 'mistral-large-4-0', effort: 'high', reasoningEffort: 'high', source: 'export' },
     { runtime: 'vibe', model: 'mistral-large-4-0', declaredModel: 'mistral-medium-3.5', source: 'export' },
+    { runtime: 'vibe', requestedModel: 'mistral-medium-3.6' },
   ]);
   const text = formatTaskBatchReport(snapshot);
   const lines = text.split('\n');
   for (const line of ['pi-part: succeeded (runtime pi)', 'codex-part: succeeded (runtime codex, model gpt-6-luna, effort medium)',
     'vibe-part: succeeded (runtime vibe, model mistral-large-4-0, effort high)',
+    'vibe-requested: succeeded (runtime vibe, model mistral-medium-3.6 (as requested))',
     'vibe-swapped: succeeded (runtime vibe, model mistral-large-4-0 (declared mistral-medium-3.5))']) {
     assert.ok(lines.some(candidate => candidate.startsWith(line)), line);
   }
