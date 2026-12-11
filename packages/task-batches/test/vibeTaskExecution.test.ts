@@ -2,6 +2,7 @@ import { TaskBatchService } from './taskBatchTestService.js';
 import assert from 'node:assert/strict';
 import { configureRecreatedWorkers } from './recreatedWorkerFixture.js';
 import { execFileSync, spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { cp, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
@@ -35,6 +36,43 @@ interface FakeVibe {
   /** Identité de session que l'export contredit. */
   contradictSession?: string;
   exitCode?: number;
+  /** Revues successives ; la dernière est rejouée quand la boucle en demande davantage. */
+  reviews?: readonly FakeReview[];
+  /** Le revieweur réutilise l'identité de l'implémenteur au lieu d'ouvrir une session neuve. */
+  reviewSession?: 'implementer';
+}
+
+/** Une revue indépendante simulée : ce que la session revieweur prouve et le verdict qu'elle rend. */
+interface FakeReview {
+  /** Axes nommés par l'export de session du revieweur : la source primaire de complétude. */
+  axes?: readonly string[];
+  /** Axes nommés par le seul flux, export muet : la source de repli. */
+  streamAxes?: readonly string[];
+  /** Verdict rendu ; `invalid` n'écrit aucun verdict exploitable. */
+  verdict?: 'approved' | 'rejected' | 'invalid';
+  reason?: string;
+}
+
+/** Une entrée `agent_result` du flux : la preuve de repli qu'un axe a réellement tourné. */
+function agentResult(axis: string): string {
+  return JSON.stringify({ type: 'agent_result', agent_path: `/root/${axis}`, child_session_id: `${axis}-child`,
+    outcome: 'completed', message: null, output: `${axis} review output` });
+}
+
+/** La revue du cycle demandé ; la dernière déclarée est rejouée au-delà. */
+function reviewAt(reviews: readonly FakeReview[] | undefined, cycle: number): FakeReview {
+  if (!reviews?.length) return {};
+  return reviews[Math.min(cycle, reviews.length - 1)];
+}
+
+/** Le flux d'une session revieweur : ses délégations observées puis son verdict unique. */
+function reviewStream(review: FakeReview): string {
+  const lines = (review.streamAxes ??review.axes ?? ['standards', 'spec']).map(agentResult);
+  if (review.verdict === 'invalid') lines.push(message('assistant', 'Reviewed.\nSLOPIFY_RESULT={"status":"done"}'));
+  else if (review.verdict === 'rejected') lines.push(message('assistant',
+    `Rejected.\nSLOPIFY_RESULT=${JSON.stringify({ status: 'failed', reason: review.reason ?? 'standards breach' })}`));
+  else lines.push(message('assistant', 'Approved.\nSLOPIFY_RESULT={"status":"succeeded"}'));
+  return lines.join('\n') + '\n';
 }
 
 async function fixture(t: { after(fn: () => Promise<void>): void }, options: FakeVibe = {}) {
@@ -73,6 +111,11 @@ async function fixture(t: { after(fn: () => Promise<void>): void }, options: Fak
   const containerPaths = new Map<string, string>();
   const sandboxes = new Map<string, string>();
   const launched: string[][] = [];
+  /** Identités de session observées pour les revieweurs, dans l'ordre des cycles. */
+  const reviewSessions: string[] = [];
+  let reviewCount = 0;
+  /** Dernière identité d'implémenteur observée, pour simuler une revue non neuve. */
+  let implementationSession: string | undefined;
   let sandbox = '';
   let removed = false;
   const realGit = (args: string[], cwd: string): SubprocessResult => {
@@ -135,19 +178,33 @@ async function fixture(t: { after(fn: () => Promise<void>): void }, options: Fak
       if (a.some(value => value.includes('vibe --version'))) return probe();
       if (a.includes('vibe')) {
         launched.push(a);
-        const sessionId = a[a.indexOf('--session-id') + 1];
+        // Une session revieweur est neuve : ni `--session-id` ni `--resume`. La chaîne implémenteur
+        // démarre sous un identifiant généré puis le reprend à chaque correction.
+        const resuming = a.includes('--resume');
+        const reviewing = !resuming && !a.includes('--session-id');
+        if (!reviewing && !resuming) implementationSession = a[a.indexOf('--session-id') + 1];
+        const sessionId = resuming ? a[a.indexOf('--resume') + 1]
+          : reviewing ? (options.reviewSession === 'implementer' ? implementationSession! : randomUUID())
+            : a[a.indexOf('--session-id') + 1];
         const promptFile = containerPaths.get(a[a.indexOf('--prompt-file') + 1]);
-        assert.ok(promptFile, 'the ticket prompt is staged inside the sandbox');
-        assert.equal(await readFile(promptFile, 'utf8'), prompt);
+        assert.ok(promptFile, 'the phase prompt is staged inside the sandbox');
+        if (!reviewing && !resuming) {
+          assert.equal(await readFile(promptFile, 'utf8'), prompt, 'the first implementer phase keeps the ticket prompt verbatim');
+        }
         const systemPromptFile = containerPaths.get(a[a.indexOf('--system-prompt-file') + 1]);
         assert.ok(systemPromptFile, 'the role prompt is staged inside the sandbox');
         assert.match(await readFile(systemPromptFile, 'utf8'), /SLOPIFY_RESULT=/);
         const outputDirectory = containerPaths.get(a[a.indexOf('--output-dir') + 1]);
         assert.ok(outputDirectory, 'the export directory exists inside the sandbox');
+        const review = reviewing ? reviewAt(options.reviews, reviewCount++) : undefined;
+        if (reviewing) reviewSessions.push(sessionId);
+        const axes = review?.axes ?? (reviewing ? ['standards', 'spec'] : []);
         await writeFile(path.join(outputDirectory, 'export.json'), JSON.stringify({
           schema_version: 1, vibe_version: '3.2.3', outcome: options.exitCode ? 'infrastructure_failure' : 'finished',
           stop_reason: null, error: options.exitCode ? { message: 'model API unavailable', code: 'provider_error' } : null,
-          session_id: options.contradictSession ?? sessionId,
+          session_id: reviewing ? sessionId : (options.contradictSession ?? sessionId),
+          ...(axes.length ? { subagents: axes.map(axis => ({ session_id: `${axis}-child`, parent_session_id: sessionId,
+            root_session_id: sessionId, agent_name: axis, agent_type: 'subagent', status: 'idle', journal_dir: null })) } : {}),
           usage: { input_tokens: 10, output_tokens: 2, cached_input_tokens: 0, total_tokens: 12 },
           cost_usd: 0.01, steps: 2, journal_dir: 'session',
           started_at: '2026-12-11T11:55:12.313934Z', ended_at: '2026-12-11T11:55:16.784104Z',
@@ -155,10 +212,10 @@ async function fixture(t: { after(fn: () => Promise<void>): void }, options: Fak
           exit_code: options.exitCode ?? 0,
         }, null, 2));
         await mkdir(path.join(outputDirectory, 'session', 'journal'), { recursive: true });
-        await writeFile(path.join(outputDirectory, 'session', 'meta.json'), JSON.stringify({ session_id: options.contradictSession ?? sessionId }));
+        await writeFile(path.join(outputDirectory, 'session', 'meta.json'), JSON.stringify({ session_id: sessionId }));
         await writeFile(path.join(outputDirectory, 'session', 'journal', '0000000000000001.jsonl'), '{"type":"projection_delta"}\n');
-        await writeFile(path.join(cwd, 'implemented.txt'), 'vibe implementation result');
-        const stdout = options.stream ?? succeeded;
+        if (!reviewing) await writeFile(path.join(cwd, 'implemented.txt'), 'vibe implementation result');
+        const stdout = reviewing ? reviewStream(review ?? {}) : (options.stream ?? succeeded);
         request.onOutput?.('stdout', stdout);
         return { exitCode: options.exitCode ?? 0, stdout, stderr: options.exitCode ? 'vibe: the run stopped\n' : '' };
       }
@@ -167,7 +224,7 @@ async function fixture(t: { after(fn: () => Promise<void>): void }, options: Fak
     throw new Error(`Unhandled sbx ${a.join(' ')}`);
   };
   const service = () => new TaskBatchService({ repositoryPath: repo, storePath: path.join(root, 'runs'), subprocessExecutor: execute });
-  return { root, repo, head, skills, batchFile, prompt, calls, execute, service, launched, sandboxes,
+  return { root, repo, head, skills, batchFile, prompt, calls, execute, service, launched, sandboxes, reviewSessions,
     get removed() { return removed; } };
 }
 
@@ -203,22 +260,23 @@ test('one Vibe task publishes a durable checkpoint, its raw streams, its report 
   assert.equal(kit.credentials[0].apiKey.value, undefined, 'the kit names the credential, it never carries the key');
 
   const workspace = path.join(path.dirname(path.dirname(directory)), 'workspaces', path.basename(directory));
-  const invocation = f.launched.at(-1)!;
+  // La chaîne implémenteur ouvre la tentative ; la revue indépendante la suit.
+  const invocation = f.launched[0];
   assert.equal(invocation[invocation.indexOf('--output') + 1], 'streaming');
   assert.equal(invocation[invocation.indexOf('--workdir') + 1], workspace, 'the headless run executes in the attempt clone');
   assert.ok(invocation.includes('--auto-approve'), 'a headless run never waits on a TTY');
   assert.ok(invocation.includes('--trust'));
   assert.match(invocation[invocation.indexOf('--session-id') + 1], /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
 
-  const exportPath = path.join(directory, 'vibe-output', 'export.json');
+  const exportPath = path.join(directory, 'vibe-output', 'implement', 'export.json');
   const exported = JSON.parse(await readFile(exportPath, 'utf8'));
   assert.equal(exported.session_id, invocation[invocation.indexOf('--session-id') + 1],
     'the generated session id is the durable identity');
   assert.equal(exported.outcome, 'finished');
   assert.ok(isRestrictive((await stat(exportPath)).mode), 'exported evidence stays private');
-  const journal = path.join(directory, 'vibe-output', 'session', 'journal', '0000000000000001.jsonl');
+  const journal = path.join(directory, 'vibe-output', 'implement', 'session', 'journal', '0000000000000001.jsonl');
   assert.ok(isRestrictive((await stat(journal)).mode));
-  assert.ok(isRestrictive((await stat(path.join(directory, 'vibe-output', 'session'))).mode));
+  assert.ok(isRestrictive((await stat(path.join(directory, 'vibe-output', 'implement', 'session'))).mode));
 
   for (const file of await evidenceFiles(directory)) {
     assert.ok(!(await readFile(file, 'utf8')).includes(SENTINEL_KEY), `no clear credential in evidence: ${file}`);
@@ -274,8 +332,9 @@ test('an export that contradicts the generated session id fails the attempt dist
   const attempt = state.tasks[0].attempts[0];
   assert.ok(attempt.diagnostics?.some(diagnostic => diagnostic.code === 'vibe_session_mismatch'
     && /11111111-2222-3333-4444-555555555555/.test(diagnostic.message)));
-  assert.ok(await readFile(path.join(path.dirname(attempt.stdoutPath!), 'vibe-output', 'export.json'), 'utf8'),
+  assert.ok(await readFile(path.join(path.dirname(attempt.stdoutPath!), 'vibe-output', 'implement', 'export.json'), 'utf8'),
     'the contradicting export is still preserved as evidence');
+  assert.equal(f.launched.length, 1, 'the contradiction stops the attempt before any review');
 });
 
 test('a non-zero Vibe invocation is diagnosed instead of being an ordinary task failure', async t => {
@@ -287,4 +346,116 @@ test('a non-zero Vibe invocation is diagnosed instead of being an ordinary task 
   assert.match(diagnostic.message, /2/, 'the diagnostic names the observed exit code');
   assert.match(diagnostic.message, /the run stopped/, 'the diagnostic forwards what Vibe wrote to stderr');
   assert.equal(f.removed, false);
+});
+
+/** Le fichier normalisé des revues d'une tentative, et son contenu. */
+async function reviewEvidence(directory: string) {
+  const file = path.join(directory, 'vibe-review-results.json');
+  return { file, content: JSON.parse(await readFile(file, 'utf8')) };
+}
+
+/** Une invocation qui ouvre une session neuve : ni `--session-id` ni `--resume`. */
+const isFreshSession = (args: string[]) => !args.includes('--session-id') && !args.includes('--resume');
+
+test('an approved two-axis review publishes the task from a fresh reviewer session', async t => {
+  const f = await fixture(t);
+  const state = await f.service().run(f.batchFile);
+  assert.equal(state.status, 'succeeded');
+  const attempt = state.tasks[0].attempts[0];
+  const directory = path.dirname(attempt.stdoutPath!);
+  assert.equal(f.launched.length, 2, 'one implementer phase, then one independent review');
+  const [implementation, review] = f.launched;
+  assert.ok(implementation.includes('--session-id'), 'the implementer chain starts under a generated identity');
+  assert.ok(isFreshSession(review), 'the reviewer opens a new session and never resumes the implementer one');
+  assert.notEqual(review[review.indexOf('--prompt-file') + 1], implementation[implementation.indexOf('--prompt-file') + 1],
+    'nothing of the implementer conversation is handed to the reviewer');
+
+  const evidence = (await reviewEvidence(directory)).content;
+  assert.equal(evidence.implementerSessionId, implementation[implementation.indexOf('--session-id') + 1]);
+  assert.equal(evidence.cycles.length, 1);
+  assert.deepEqual(evidence.cycles[0].axes, { standards: true, spec: true });
+  assert.equal(evidence.cycles[0].axesSource, 'export', 'the session export is the completeness source');
+  assert.equal(evidence.cycles[0].adjudication, 'approved');
+  assert.equal(evidence.cycles[0].reviewerSessionId, f.reviewSessions[0]);
+  assert.notEqual(evidence.cycles[0].reviewerSessionId, evidence.implementerSessionId,
+    'a review never shares the implementer session');
+  assert.equal((await stat((await reviewEvidence(directory)).file)).mode & 0o077, 0, 'review evidence stays private');
+  const reviewerExport = JSON.parse(await readFile(path.join(directory, 'vibe-output', 'review-1', 'export.json'), 'utf8'));
+  assert.equal(reviewerExport.session_id, f.reviewSessions[0], 'the observable reviewer identity is durable');
+});
+
+test('the stream stands in for a silent export when it names both axes', async t => {
+  const f = await fixture(t, { reviews: [{ axes: [], streamAxes: ['standards', 'spec'] }] });
+  const state = await f.service().run(f.batchFile);
+  assert.equal(state.status, 'succeeded');
+  const evidence = (await reviewEvidence(path.dirname(state.tasks[0].attempts[0].stdoutPath!))).content;
+  assert.equal(evidence.cycles[0].axesSource, 'stream', 'the stream is the fallback proof');
+  assert.deepEqual(evidence.cycles[0].axes, { standards: true, spec: true });
+});
+
+test('an approval with no observed axis is refused with its own diagnostic', async t => {
+  const f = await fixture(t, { reviews: [{ axes: [], streamAxes: [] }] });
+  const state = await f.service().run(f.batchFile);
+  assert.equal(state.status, 'failed');
+  const attempt = state.tasks[0].attempts[0];
+  assert.ok(attempt.diagnostics?.some(diagnostic => diagnostic.code === 'vibe_review_incomplete'),
+    'a missing axis is not a rejection: it has its own code');
+  assert.equal(f.launched.length, 2, 'an unproven approval opens no correction');
+  assert.equal(git(f.repo, 'rev-parse', state.integrationBranch), f.head, 'no checkpoint is published');
+});
+
+test('a review that reuses the implementer session is refused as a non-fresh review', async t => {
+  const f = await fixture(t, { reviewSession: 'implementer' });
+  const state = await f.service().run(f.batchFile);
+  assert.equal(state.status, 'failed');
+  assert.ok(state.tasks[0].attempts[0].diagnostics?.some(diagnostic => diagnostic.code === 'vibe_review_not_fresh'));
+});
+
+test('a rejection opens a correction cycle in the implementer session, then a fresh review', async t => {
+  const f = await fixture(t, { reviews: [{ verdict: 'rejected', reason: 'standards breach: no doc comment' }, {}] });
+  const state = await f.service().run(f.batchFile);
+  assert.equal(state.status, 'succeeded');
+  assert.equal(f.launched.length, 4, 'implementation, review, correction, fresh review');
+  const [implementation, firstReview, correction, secondReview] = f.launched;
+  const identity = implementation[implementation.indexOf('--session-id') + 1];
+  assert.equal(correction[correction.indexOf('--resume') + 1], identity,
+    'the correction resumes the implementer conversation');
+  assert.ok(!correction.includes('--session-id'), 'a correction never re-creates the session');
+  assert.ok(isFreshSession(secondReview), 'the follow-up review is a new session');
+  assert.notEqual(secondReview[secondReview.indexOf('--output-dir') + 1],
+    firstReview[firstReview.indexOf('--output-dir') + 1], 'each cycle keeps its own export');
+  assert.notEqual(f.reviewSessions[0], f.reviewSessions[1]);
+
+  const directory = path.dirname(state.tasks[0].attempts[0].stdoutPath!);
+  const evidence = (await reviewEvidence(directory)).content;
+  assert.deepEqual(evidence.cycles.map((cycle: { adjudication: string }) => cycle.adjudication), ['rejected', 'approved']);
+  assert.match(evidence.cycles[0].reason, /no doc comment/, 'the rejection keeps its reason as evidence');
+  assert.match(await readFile(state.tasks[0].attempts[0].reportPath!, 'utf8'), /no doc comment/,
+    'the report echoes what the review rejected');
+  assert.equal(path.dirname(state.tasks[0].attempts[0].stdoutPath!), directory);
+});
+
+test('three rejections block the task without a fourth cycle', async t => {
+  const f = await fixture(t, { reviews: [
+    { verdict: 'rejected', reason: 'first' }, { verdict: 'rejected', reason: 'second' }, { verdict: 'rejected', reason: 'third' },
+  ] });
+  const state = await f.service().run(f.batchFile);
+  assert.equal(state.status, 'failed');
+  assert.equal(f.reviewSessions.length, 3, 'exactly three independent reviews');
+  assert.equal(f.launched.length, 6, 'three implementer phases and three reviews, no fourth cycle');
+  assert.equal(f.launched.filter(isFreshSession).length, 3);
+  const attempt = state.tasks[0].attempts[0];
+  assert.ok(attempt.diagnostics?.some(diagnostic => diagnostic.code === 'vibe_review_rejected' && /rejected the work 3 times/.test(diagnostic.message)));
+  const evidence = (await reviewEvidence(path.dirname(attempt.stdoutPath!))).content;
+  assert.deepEqual(evidence.cycles.map((cycle: { adjudication: string }) => cycle.adjudication),
+    ['rejected', 'rejected', 'rejected']);
+  assert.equal(git(f.repo, 'rev-parse', state.integrationBranch), f.head, 'a blocked task publishes nothing');
+});
+
+test('an invalid reviewer verdict is never a success and consumes no cycle', async t => {
+  const f = await fixture(t, { reviews: [{ verdict: 'invalid' }] });
+  const state = await f.service().run(f.batchFile);
+  assert.equal(state.status, 'failed');
+  assert.ok(state.tasks[0].attempts[0].diagnostics?.some(diagnostic => diagnostic.code === 'agent_outcome_invalid'));
+  assert.equal(f.launched.length, 2, 'no correction is opened on an unreadable verdict');
 });
