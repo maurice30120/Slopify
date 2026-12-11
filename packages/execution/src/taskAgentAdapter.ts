@@ -1,4 +1,4 @@
-import type { SubprocessResult, TaskExecutionRequest, TaskDiagnostic } from './index.js';
+import type { SubprocessResult, TaskAgent, TaskExecutionRequest, TaskDiagnostic } from './index.js';
 
 /**
  * Contrat d'adaptateur d'agent : l'environnement d'exécution fournit les commandes
@@ -15,7 +15,7 @@ export interface TaskAgentContext extends TaskExecutionRequest {
 }
 
 export interface TaskAgentAdapter {
-  agent: 'codex' | 'pi';
+  agent: TaskAgent;
   /** Préparation propre à l'agent avant la création de la sandbox (kit, chemins). */
   prepare(context: TaskAgentContext): Promise<{ createTarget: string; createMounts?: string[] }>;
   /** Invocation de l'agent et traitement de ses événements, verdicts et preuves. */

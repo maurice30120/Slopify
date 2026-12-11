@@ -2,9 +2,9 @@
 
 ## Agent Host, task agent and model
 
-`slopify init --host pi|codex|all` selects which Agent Host integration files to install in the target project. The starter batch also sets defaults to `agent: "codex"`, `model: "gpt-6-luna"` and `effort: "medium"`.
+`slopify init --host pi|codex|vibe|all` selects which Agent Host integration files to install in the target project. The starter batch also sets defaults to `agent: "codex"`, `model: "gpt-6-luna"` and `effort: "medium"`.
 
-As Agent Host, choose the runner, model and effort that fit each task. Omitted task fields inherit `defaults`; set task-level `agent`, `model` and/or `effort` to override them. For example, choose `agent: "codex"`, `model: "gpt-6-luna"`, `effort: "medium"` for a balanced Codex task, or use another Codex model and an effort supported by that model when the task calls for it. `agent` must be `pi` or `codex`.
+As Agent Host, choose the runner, model and effort that fit each task. Omitted task fields inherit `defaults`; set task-level `agent`, `model` and/or `effort` to override them. For example, choose `agent: "codex"`, `model: "gpt-6-luna"`, `effort: "medium"` for a balanced Codex task, or use another Codex model and an effort supported by that model when the task calls for it. `agent` must be `pi`, `codex` or `vibe`. A Vibe task is accepted by the manifest, but no Vibe runtime exists yet: it fails with the `agent_runtime_unavailable` diagnostic instead of running on another agent, and it accepts no task-level `model` or `effort`.
 
 For a Codex task that needs more reasoning than the starter's `medium` default, the Agent Host can write:
 

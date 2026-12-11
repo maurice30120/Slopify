@@ -481,7 +481,8 @@ export function displayCommand(command: string[]): string {
 
 function taskDetails(task: BatchTaskState): string[] {
   const attempt = task.attempts.at(-1);
-  const config = [task.agent, task.model, task.effort ? `effort ${task.effort}` : undefined].filter(Boolean).join(', ');
+  // Le runtime est nommé explicitement ; le modèle et l'effort restent facultatifs.
+  const config = [`runtime ${task.agent}`, task.model, task.effort ? `effort ${task.effort}` : undefined].filter(Boolean).join(', ');
   const lines = [`${task.id}: ${task.status} (${config})${attempt ? ` — attempt ${task.attempts.length}: ${attempt.attemptId}` : ''}`];
   if (task.blockedBy?.length) lines.push(`  Blocked by: ${task.blockedBy.join(', ')}`);
   if (attempt?.exitCode !== undefined) lines.push(`  Agent exit code: ${attempt.exitCode}`);

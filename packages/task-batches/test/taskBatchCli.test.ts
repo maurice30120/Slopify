@@ -187,6 +187,22 @@ test('execution announces its run and progress on stderr while stdout remains on
   assert.ok(Array.isArray(final.nextActions));
 });
 
+test('status names the runtime of each task in both text and JSON output', async () => {
+  const durable = durableRun();
+  durable.tasks = [
+    { id: 'vibe-work', status: 'failed', dependsOn: [], agent: 'vibe', prompt: 'vibe', source: 'vibe.md', attempts: [] },
+    { id: 'codex-work', status: 'pending', dependsOn: ['vibe-work'], agent: 'codex', prompt: 'codex', source: 'codex.md', attempts: [] },
+  ];
+  const text = output();
+  assert.equal(await runTaskBatchCli(['status', durable.runId], text, '/repo', () => service(durable)), 0);
+  assert.ok(text.messages[0].split('\n').includes('vibe-work: failed (runtime vibe)'));
+  assert.ok(text.messages[0].split('\n').includes('codex-work: pending (runtime codex)'));
+  const json = output();
+  assert.equal(await runTaskBatchCli(['status', durable.runId, '--json'], json, '/repo', () => service(durable)), 0);
+  assert.deepEqual(JSON.parse(json.messages[0]).tasks.map((item: { id: string; agent: string }) => ({ id: item.id, agent: item.agent })),
+    [{ id: 'vibe-work', agent: 'vibe' }, { id: 'codex-work', agent: 'codex' }]);
+});
+
 test('generic command errors are machine-readable with --json', async () => {
   const sink = output();
   assert.equal(await runTaskBatchCli(['resume', 'run', '--json'], sink, '/repo', () => ({

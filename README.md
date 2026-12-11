@@ -57,8 +57,8 @@ indépendamment du répertoire de travail courant.
 Sans installation globale : `npm run slopify -- tasks run batch.json --json`.
 
 `slopify init` prépare uniquement le projet ciblé (`--cwd`) pour la V2 : exemples
-dans `.scratch/slopify/`, conventions locales et skill hôte Pi/Codex. `--host`
-accepte `pi`, `codex` ou `all`; `--yes` choisit `all` par défaut. Une relance
+dans `.scratch/slopify/`, conventions locales et skill hôte Pi/Codex/Vibe. `--host`
+accepte `pi`, `codex`, `vibe` ou `all`; `--yes` choisit `all` par défaut. Une relance
 réécrit tous les fichiers possédés par init, sans sauvegarde, et préserve les autres.
 Le choix d'hôte reste interactif sans `--host`, mais le pull project-scope de
 `mattpocock/skills` est toujours automatique et non interactif. Il est géré par la
@@ -66,15 +66,19 @@ CLI `skills`; son échec est un avertissement. Init ne consulte ni ne modifie le
 store global `sbx`.
 
 Cette commande adapte l'intention de l'issue historique #45 au contrat V2 : aucun
-asset `.acp`, Vibe ou Copilot et aucune restauration des anciennes commandes. Les
+asset `.acp` ni Copilot et aucune restauration des anciennes commandes. Les
 ADR historiques restent archivées ; l'ADR dual-mode de la V2 remplace les
 anciennes décisions exclusivement Docker/ACP.
 
 Le lot contient `specFile`, des `defaults` facultatifs et `tasks`. Init propose
 `agent: "codex"`, `model: "gpt-6-luna"`, `effort: "medium"` comme base ; l'Agent
 Host choisit les paramètres par tâche et peut les surcharger. `model` et `effort`
-s'appliquent aux tâches Codex. Slopify valide tout le lot avant lancement et
-transmet les prompts sans réécrire les instructions de skills.
+s'appliquent aux tâches Codex, et Pi utilise sa configuration native.
+`agent` accepte aussi `vibe` : le manifeste l'accepte dès maintenant, mais aucun
+runtime Vibe n'existe encore, donc une telle tâche échoue à l'exécution avec le
+diagnostic `agent_runtime_unavailable` au lieu de partir sur un autre agent.
+Slopify valide tout le lot avant lancement et transmet les prompts sans réécrire
+les instructions de skills.
 Il conserve l’état durable, les rapports et la branche `feature/slopify-<run-id>`
 sans modifier la branche de travail de l’utilisateur.
 

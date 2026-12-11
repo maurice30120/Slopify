@@ -32,7 +32,7 @@ test('plans and installs common and selected host assets, then overwrites owned 
   assert.match(await readFile(path.join(target, '.scratch/slopify/spec.md'), 'utf8'), /Slopify V2/);
 });
 
-test('all installs both manifest hosts without changing unrelated or outside files', async t => {
+test('all installs every manifest host without changing unrelated or outside files', async t => {
   const target = await mkdtemp(path.join(tmpdir(), 'slopify-init-'));
   const outside = await mkdtemp(path.join(tmpdir(), 'slopify-outside-'));
   t.after(() => Promise.all([rm(target, { recursive: true, force: true }), rm(outside, { recursive: true, force: true })]));
@@ -46,10 +46,12 @@ test('all installs both manifest hosts without changing unrelated or outside fil
 
   await access(path.join(target, '.pi/skills/slopify-launch/SKILL.md'));
   await access(path.join(target, '.agents/skills/slopify-launch/SKILL.md'));
+  await access(path.join(target, '.vibe/skills/slopify-launch/SKILL.md'));
   assert.equal(await readFile(unrelated, 'utf8'), 'target unchanged');
   assert.equal(await readFile(outsideFile, 'utf8'), 'outside unchanged');
   assert.ok(result.created.includes('.pi/skills/slopify-launch/SKILL.md'));
   assert.ok(result.created.includes('.agents/skills/slopify-launch/SKILL.md'));
+  assert.ok(result.created.includes('.vibe/skills/slopify-launch/SKILL.md'));
 });
 
 test('validates every destination before mutation and rejects escaping symlinks', async t => {

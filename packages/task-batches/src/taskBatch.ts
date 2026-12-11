@@ -1198,7 +1198,8 @@ export type { TaskAgent, TaskEffort } from '@slopify/execution';
 
 export interface BatchTaskDefaults {
   agent?: TaskAgent;
-  /** Valeurs par défaut des tâches Codex ; Pi garde son modèle et son effort configurés. */
+  /** Valeurs par défaut des tâches Codex ; Pi garde son modèle et son effort configurés,
+   * et une tâche Vibe n'en hérite pas tant qu'aucun adaptateur Vibe n'existe. */
   model?: string;
   effort?: TaskEffort;
 }
@@ -1286,8 +1287,8 @@ function validateBatch(input: unknown): TaskBatch {
     if (!record(input.defaults)) report('invalid_defaults', 'defaults', 'Expected an object with optional agent, model and effort defaults.');
     else {
       const raw = input.defaults;
-      if (raw.agent !== undefined && raw.agent !== 'pi' && raw.agent !== 'codex') {
-        report('invalid_default_agent', 'defaults.agent', 'Agent must be pi or codex.');
+      if (raw.agent !== undefined && !isTaskAgent(raw.agent)) {
+        report('invalid_default_agent', 'defaults.agent', `Agent must be ${acceptedAgents()}.`);
       }
       if (raw.model !== undefined && !nonempty(raw.model)) {
         report('invalid_default_model', 'defaults.model', 'Expected a nonempty Codex model name.');
@@ -1296,7 +1297,7 @@ function validateBatch(input: unknown): TaskBatch {
         report('invalid_default_effort', 'defaults.effort', `Effort must be one of: ${TASK_EFFORTS.join(', ')}.`);
       }
       defaults = {
-        ...(raw.agent === 'pi' || raw.agent === 'codex' ? { agent: raw.agent } : {}),
+        ...(isTaskAgent(raw.agent) ? { agent: raw.agent } : {}),
         ...(nonempty(raw.model) ? { model: raw.model } : {}),
         ...(isTaskEffort(raw.effort) ? { effort: raw.effort } : {}),
       };
@@ -1318,13 +1319,18 @@ function validateBatch(input: unknown): TaskBatch {
       report('invalid_dependencies', `${at}.dependsOn`, 'Expected a list of nonempty task IDs.');
     }
     const effectiveAgent = task.agent === undefined ? defaults.agent : task.agent;
-    if (effectiveAgent !== 'pi' && effectiveAgent !== 'codex') report('invalid_agent', `${at}.agent`, 'Set agent to pi or codex, either on the task or in defaults.agent.');
+    if (!isTaskAgent(effectiveAgent)) report('invalid_agent', `${at}.agent`, `Set agent to ${acceptedAgents()}, either on the task or in defaults.agent.`);
     if (task.model !== undefined && !nonempty(task.model)) report('invalid_model', `${at}.model`, 'Expected a nonempty Codex model name.');
     if (task.effort !== undefined && !isTaskEffort(task.effort)) {
       report('invalid_effort', `${at}.effort`, `Effort must be one of: ${TASK_EFFORTS.join(', ')}.`);
     }
     if (effectiveAgent === 'pi' && (task.model !== undefined || task.effort !== undefined)) {
       report('unsupported_pi_settings', at, 'Pi tasks use the configured Pi model and do not accept task-level model or effort overrides.');
+    }
+    // Aucun adaptateur Vibe n'existe encore : accepter un modèle ou un effort reviendrait
+    // à promettre un réglage que rien n'honore. Le manifeste le refuse explicitement.
+    if (effectiveAgent === 'vibe' && (task.model !== undefined || task.effort !== undefined)) {
+      report('unsupported_vibe_settings', at, 'Vibe tasks cannot honour a model or effort until a Vibe runtime exists; remove the task-level overrides.');
     }
     if (!nonempty(task.source)) report('invalid_source', `${at}.source`, 'Expected a nonempty file or issue reference.');
   }
@@ -1389,6 +1395,18 @@ function isSafeInputFilePath(value: string): boolean {
 }
 
 const TASK_EFFORTS: readonly TaskEffort[] = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+
+/** Agents acceptés par le manifeste ; l'adaptateur d'exécution reste un contrat séparé. */
+const TASK_AGENTS: readonly TaskAgent[] = ['pi', 'codex', 'vibe'];
+
+function isTaskAgent(value: unknown): value is TaskAgent {
+  return typeof value === 'string' && TASK_AGENTS.includes(value as TaskAgent);
+}
+
+/** Liste des agents acceptés telle qu'elle apparaît dans les diagnostics de manifeste. */
+function acceptedAgents(): string {
+  return `${TASK_AGENTS.slice(0, -1).join(', ')} or ${TASK_AGENTS[TASK_AGENTS.length - 1]}`;
+}
 
 function isTaskEffort(value: unknown): value is TaskEffort {
   return typeof value === 'string' && TASK_EFFORTS.includes(value as TaskEffort);

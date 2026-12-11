@@ -40,8 +40,21 @@ test('omitted host prompts interactively, while --yes defaults to every manifest
     const effectiveArgs = ['--cwd', target, ...args];
     assert.equal(await runInitCli(effectiveArgs, output, process.cwd(), { packageRoot, execute: async () => ({ exitCode: 0, stdout: '', stderr: '' }), interactive: true }), 0);
     assert.match(output.out[0], new RegExp(expected.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
-    if (!args.includes('--yes')) assert.deepEqual(choices, ['codex', 'pi', 'all']);
+    if (!args.includes('--yes')) assert.deepEqual(choices, ['codex', 'pi', 'vibe', 'all']);
   }
+});
+
+test('Vibe is an accepted host and installs its own launch skill', async t => {
+  const target = await mkdtemp(path.join(tmpdir(), 'slopify-cli-')); t.after(() => rm(target, { recursive: true, force: true }));
+  const output = sink();
+  assert.equal(await runInitCli(['--cwd', target, '--host', 'vibe', '--yes'], output, process.cwd(), {
+    packageRoot, execute: async () => ({ exitCode: 0, stdout: '', stderr: '' }), interactive: false,
+  }), 0);
+  assert.match(output.out[0], /Initialized .* for vibe/);
+  assert.match(await readFile(path.join(target, '.vibe/skills/slopify-launch/SKILL.md'), 'utf8'), /slopify-launch/);
+  assert.match(await readFile(path.join(target, '.vibe/skills/slopify-launch/GUIDE.md'), 'utf8'), /--host/);
+  await assert.rejects(access(path.join(target, '.pi')), /ENOENT/);
+  await assert.rejects(access(path.join(target, '.agents')), /ENOENT/);
 });
 
 test('interactive host selection still pulls skills automatically in project scope', async t => {

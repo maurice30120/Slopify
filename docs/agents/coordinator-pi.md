@@ -137,7 +137,7 @@ Pi construit un **fichier JSON unique** (`batch.json`) contenant :
    - Inclure **toujours** : la description, les critères, les interfaces de test approuvées
 4. **`tasks[i].dependsOn`** : Liste des identifiants de tâches **du même lot**
 5. **`defaults` et choix de l'Agent Host** : `init` prépare les valeurs de base `agent: "codex"`, `model: "gpt-6-luna"`, `effort: "medium"`. L'Agent Host doit choisir le runner, le modèle et l'effort adaptés à chaque tâche, puis écrire les champs tâche par tâche pour surcharger ces valeurs si nécessaire.
-6. **`tasks[i].agent`** : `"pi"` ou `"codex"`. Le champ sélectionne le runner et peut hériter de `defaults.agent`. Les tâches Codex transmettent `model` avec `--model` et `effort` avec `-c model_reasoning_effort=...`; les champs de tâche remplacent les valeurs par défaut. Les tâches Pi utilisent le modèle configuré `zai-glm-5-3` et rejettent les surcharges `model` ou `effort` au niveau de la tâche.
+6. **`tasks[i].agent`** : `"pi"`, `"codex"` ou `"vibe"`. Le champ sélectionne le runner et peut hériter de `defaults.agent`. Les tâches Codex transmettent `model` avec `--model` et `effort` avec `-c model_reasoning_effort=...`; les champs de tâche remplacent les valeurs par défaut. Les tâches Pi utilisent le modèle configuré `zai-glm-5-3` et rejettent les surcharges `model` ou `effort` au niveau de la tâche. Aucun runtime Vibe n'existe encore : une tâche Vibe est acceptée par le manifeste, n'accepte non plus ni `model` ni `effort` au niveau de la tâche, et échoue à l'exécution avec le diagnostic `agent_runtime_unavailable` plutôt que de partir sur un autre agent.
 7. **`tasks[i].source`** : Référence d'origine **non vide** (fichier local ou URL d'issue)
 8. **`inputFiles`** (facultatif) : chemins des manifests et fichiers locaux lus par les tâches. Les déclarer ici permet à Slopify de vérifier qu'ils sont suivis dans le commit de base du run et donc présents dans les sandboxes.
 9. **`validationCommands`** (facultatif) : commandes de validation du projet, une par ligne. Slopify les fige dans l'état du run et les échoé dans `tasks status` et dans le rapport ; **aucun worker ne les exécute**, c'est Pi qui les lance à la clôture, sur la branche d'intégration (voir 6.4).
@@ -151,7 +151,7 @@ Avant de soumettre le lot à Slopify, Pi **doit** vérifier :
    - Si un prérequis externe est inachevé → **bloquer le lancement** et signaler à l'utilisateur
    - Exemple : Si `task-total` dépend de `org/repo#44` (non dans le lot) → refus
 3. **Cohérence des dépendances** : Le graphe est acyclique et toutes les dépendances référencent des tâches du lot
-4. **Attribution des agents** : Chaque tâche résout un agent valide (`pi` ou `codex`) depuis son champ ou `defaults.agent`; pour Codex, choisir explicitement un modèle et un effort adaptés si les valeurs de base ne conviennent pas
+4. **Attribution des agents** : Chaque tâche résout un agent valide (`pi`, `codex` ou `vibe`) depuis son champ ou `defaults.agent`; n'attribuer `vibe` qu'une fois un runtime Vibe disponible; pour Codex, choisir explicitement un modèle et un effort adaptés si les valeurs de base ne conviennent pas
 5. **Interfaces de test** : Les interfaces approuvées sont incluses dans chaque prompt
 6. **Sources du lot** : Lire les manifests réellement utilisés, vérifier la provenance et la licence, et confirmer que chaque partition demandée dispose des sources attendues. Déclarer tous les fichiers locaux dans `inputFiles`; Slopify refuse le lancement si un fichier déclaré n'existe pas dans le commit de base. Si le manifeste ou une autorisation de collecte manque, bloquer le lancement et demander les sources ou l'accord explicite avant toute collecte.
 
@@ -215,7 +215,8 @@ Slopify rejette le lot **avant toute exécution** si :
 | `duplicate_id` | ID dupliqué | "Duplicate task ID \"X\"." |
 | `invalid_prompt` | Prompt vide | "Expected the complete nonempty task prompt." |
 | `invalid_dependencies` | `dependsOn` invalide | "Expected a list of nonempty task IDs." |
-| `invalid_agent` | Agent inconnu | "Agent must be pi or codex." |
+| `invalid_agent` / `invalid_default_agent` | Agent inconnu, sur la tâche ou dans `defaults.agent` | "Agent must be pi, codex or vibe." |
+| `unsupported_pi_settings` / `unsupported_vibe_settings` | `model` ou `effort` sur une tâche Pi, ou sur une tâche Vibe sans runtime | Diagnostic sur la tâche |
 | `invalid_source` | Source vide | "Expected a nonempty file or issue reference." |
 | `invalid_validation_commands` / `invalid_validation_command` | `validationCommands` vide, non tableau, ou commande vide, multiligne ou contenant un octet NUL | Diagnostic sur `validationCommands` |
 | `invalid_input_files` / `invalid_input_file` / `duplicate_input_file` | Liste mal formée, chemin absolu/hors dépôt ou dupliqué, ou source qui n'est pas un fichier régulier (symlink, dossier, sous-module) | Diagnostic sur `inputFiles` |
@@ -823,7 +824,7 @@ La CLI expose uniquement les commandes `tasks`. `list`, `run <pipeline> <prompt>
 
 - [ ] Toutes les tâches de la spec sont incluses dans le lot
 - [ ] Aucune dépendance externe non résolue
-- [ ] Chaque tâche a un agent valide (`pi` ou `codex`)
+- [ ] Chaque tâche a un agent valide (`pi`, `codex` ou `vibe`)
 - [ ] Chaque prompt contient le texte complet du ticket + invocation du skill
 - [ ] Les interfaces de test approuvées sont incluses
 - [ ] Les fichiers d'entrée locaux sont déclarés dans `inputFiles`, présents au commit de base et couvrent toutes les partitions avec une provenance et une licence vérifiées
