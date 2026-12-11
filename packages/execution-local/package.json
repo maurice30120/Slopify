@@ -22,6 +22,7 @@
     "node": ">=22.19.0"
   },
   "dependencies": {
+    "@slopify/agent-vibe": "file:../agent-vibe",
     "@slopify/execution": "file:../execution"
   }
 }
