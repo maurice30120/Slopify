@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
@@ -8,21 +9,35 @@ import { createVibeTaskAdapter } from '../src/index.js';
 
 const ASSISTANT = (text: string) => JSON.stringify({ type: 'message', role: 'assistant', content: [{ type: 'text', text }], outcome: { type: 'committed' } });
 const NOTICE = (text: string) => JSON.stringify({ type: 'notice', level: 'info', message: text, detail: { kind: 'hook_run_started' } });
+/** Une entrée `agent_result` du flux : la preuve de repli qu'un axe a réellement tourné. */
+const AGENT_RESULT = (axis: string) => JSON.stringify({ type: 'agent_result', agent_path: `/root/${axis}`,
+  child_session_id: `${axis}-child`, outcome: 'completed', message: null, output: `${axis} review` });
+const APPROVED = `${AGENT_RESULT('standards')}\n${AGENT_RESULT('spec')}\n${ASSISTANT('approved\nSLOPIFY_RESULT={"status":"succeeded"}')}\n`;
 
 interface FakeVibe {
-  /** Flux brut du `--output streaming`. */
+  /** Flux brut du `--output streaming` de la phase implémenteur. */
   stream?: string;
   /** Code de sortie du processus headless. */
   exitCode?: number;
   /** Ressource que la sonde refuse. */
   unavailable?: 'binary' | 'skills' | 'readonly' | 'config';
-  /** Identité de session écrite dans l'export, au lieu de celle générée. */
+  /** Identité de session écrite dans l'export implémenteur, au lieu de celle générée. */
   exportedSessionId?: string;
-  /** L'export n'est pas écrit du tout. */
+  /** L'export de la phase implémenteur n'est pas écrit du tout. */
   noExport?: boolean;
+  /** Flux brut du revieweur. */
+  reviewStream?: string;
+  /** Axes nommés par l'export du revieweur. */
+  reviewAxes?: readonly string[];
+  /** L'export du revieweur n'est pas écrit du tout. */
+  reviewNoExport?: boolean;
+  /** Identité observée du revieweur. */
+  reviewSessionId?: string;
+  /** Le diff publié pour les revieweurs. */
+  patch?: string;
 }
 
-/** Faux `sbx` minimal : la sonde, la copie entrante et l'invocation headless sont simulées. */
+/** Faux `sbx` minimal : la sonde, la copie entrante, les deux phases headless et la copie sortante. */
 async function fixture(t: { after(fn: () => Promise<void>): void }, options: FakeVibe = {}) {
   const root = await mkdtemp(path.join(tmpdir(), 'slopify-vibe-adapter-'));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -36,7 +51,10 @@ async function fixture(t: { after(fn: () => Promise<void>): void }, options: Fak
   const commands: string[][] = [];
   /** Chemins conteneur matérialisés par la copie entrante, et leur origine hôte. */
   const containerPaths = new Map<string, string>();
+  /** Invocations headless observées, dans l'ordre. */
   const invocations: string[][] = [];
+  /** Identités de session observées pour chaque revieweur. */
+  const reviewSessions: string[] = [];
   const probe = (): SubprocessResult => {
     switch (options.unavailable) {
       case 'binary': return { exitCode: 127, stdout: '', stderr: 'vibe: command not found' };
@@ -70,17 +88,29 @@ async function fixture(t: { after(fn: () => Promise<void>): void }, options: Fak
         return ok();
       }
       if (a.some(value => value.includes('vibe --version'))) return probe();
+      const git = a.indexOf('git');
+      if (git >= 0) return ok(options.patch ?? 'diff --git a/implemented.ts b/implemented.ts\n+export const implemented = true;\n');
       if (a.includes('vibe')) {
         invocations.push(a);
-        const sessionId = a[a.indexOf('--session-id') + 1];
+        // La chaîne implémenteur démarre sous une identité générée puis la reprend ; le revieweur
+        // n'en reçoit aucune et ouvre donc une session neuve à chaque cycle.
+        const resuming = a.includes('--resume');
+        const reviewing = !resuming && !a.includes('--session-id');
+        const sessionId = reviewing ? (options.reviewSessionId ?? randomUUID())
+          : resuming ? a[a.indexOf('--resume') + 1] : a[a.indexOf('--session-id') + 1];
+        if (reviewing) reviewSessions.push(sessionId);
         const output = containerPaths.get(a[a.indexOf('--output-dir') + 1])!;
-        if (!options.noExport) {
+        if (!(reviewing ? options.reviewNoExport : options.noExport)) {
+          const axes = options.reviewAxes ?? ['standards', 'spec'];
           await writeFile(path.join(output, 'export.json'), JSON.stringify({ schema_version: 1, outcome: 'finished',
-            session_id: options.exportedSessionId ?? sessionId, exit_code: 0 }));
+            session_id: reviewing ? sessionId : (options.exportedSessionId ?? sessionId), exit_code: 0,
+            ...(reviewing ? { subagents: axes.map(axis => ({ session_id: `${axis}-child`, parent_session_id: sessionId,
+              root_session_id: sessionId, agent_name: axis, agent_type: 'subagent', status: 'idle', journal_dir: null })) } : {}) }));
           await mkdir(path.join(output, 'session'), { recursive: true });
           await writeFile(path.join(output, 'session', 'meta.json'), '{"session_id":"x"}');
         }
-        const stream = options.stream ?? `${ASSISTANT('vibe report\nSLOPIFY_RESULT={"status":"succeeded"}')}\n`;
+        const stream = reviewing ? (options.reviewStream ?? APPROVED)
+          : (options.stream ?? `${ASSISTANT('vibe report\nSLOPIFY_RESULT={"status":"succeeded"}')}\n`);
         return { exitCode: options.exitCode ?? 0, stdout: stream, stderr: options.exitCode ? 'vibe: the run stopped\n' : '' };
       }
       return ok();
@@ -94,7 +124,7 @@ async function fixture(t: { after(fn: () => Promise<void>): void }, options: Fak
     sandboxName: 'slopify-sandbox', containerWorkspacePath: path.join(root, 'workspace'),
     containerContextPath, skillsStore, command,
   };
-  return { root, resultDirectory, context, commands, invocations, containerPaths, prompt };
+  return { root, resultDirectory, context, commands, invocations, reviewSessions, containerPaths, prompt };
 }
 
 test('the Vibe kit declares the API host and a proxy-managed credential, and is validated', async t => {
@@ -134,7 +164,7 @@ test('the Vibe headless invocation is one phase, non-interactive and session-ide
   assert.ok(!invocation.includes('--thinking'), 'effort belongs to #211');
   const sessionId = invocation[invocation.indexOf('--session-id') + 1];
   assert.match(sessionId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/, 'a generated v4 identity, not a resume');
-  assert.equal(f.invocations.length, 1, 'one headless invocation per phase');
+  assert.equal(f.invocations.length, 2, 'one implementer phase, then one independent review');
   assert.match(result.report, /vibe report/);
   assert.match(result.report, new RegExp(sessionId), 'the report names the durable session identity');
 });
@@ -143,13 +173,58 @@ test('the role prompt carries the shared harness and the Vibe section, not the s
   const f = await fixture(t);
   await createVibeTaskAdapter().run(f.context);
   const staged = f.commands.filter(args => args[0] === 'cp').map(args => args[1]);
-  const systemPrompt = staged.find(file => file.endsWith('system-prompt.md'))!;
+  const systemPrompt = staged.find(file => file.endsWith('implementer-system-prompt.md'))!;
   const content = await readFile(systemPrompt, 'utf8');
   assert.match(content, /Shared harness\./, 'the executor keeps ownership of the shared harness text');
   assert.match(content, /Vibe/, 'the adapter appends its own section');
   assert.match(content, /SLOPIFY_RESULT/, 'the agent is told exactly what a verdict is');
+  assert.match(content, /independent review follows each implementation phase/,
+    'the implementer is told the review is never its own');
   const promptFile = staged.find(file => file.endsWith('prompt.txt'))!;
   assert.equal(await readFile(promptFile, 'utf8'), f.prompt, 'the ticket prompt is preserved verbatim');
+});
+
+test('the reviewer session declares two distinct read-only subagents and caps the fan-out', async t => {
+  const f = await fixture(t);
+  await createVibeTaskAdapter().run(f.context);
+  const review = f.invocations[1];
+  assert.ok(!review.includes('--session-id'), 'the reviewer takes no identity of its own');
+  assert.ok(!review.includes('--resume'), 'the reviewer never resumes the implementer conversation');
+  assert.ok(review.includes('VIBE_MAX_SUBAGENTS=2'), 'the session caps the fan-out to the two axes');
+  for (const axis of ['standards', 'spec']) {
+    const profile = await readFile(path.join(f.resultDirectory, 'vibe-config', 'agents', `${axis}.toml`), 'utf8');
+    assert.match(profile, /agent_type = "subagent"/, `${axis} is a subagent`);
+    assert.match(profile, new RegExp(`display_name = "[^"]*${axis}`, 'i'));
+    const tools = /enabled_tools = \[(.*)\]/.exec(profile)![1].split(',').map(tool => tool.trim().replaceAll('"', ''));
+    assert.deepEqual(tools.sort(), ['grep', 'read_file', 'skill'], `${axis} can only read`);
+    for (const writing of ['bash', 'write_file', 'edit', 'task', 'todo']) {
+      assert.ok(!tools.includes(writing), `${axis} cannot ${writing}`);
+    }
+    assert.match(profile, /instructions = "[^"]*read-only/, `${axis} is told it is read-only`);
+  }
+  // Les profils sont installés dans la sandbox par l'adaptateur, jamais dans le dépôt de la tâche.
+  const installed = f.commands.filter(args => args[0] === 'exec' && args.some(value => value.includes('/agents/')));
+  assert.equal(installed.length, 1, 'the profiles are installed once, before the first review');
+});
+
+test('the reviewer prompt forces the two delegations and the read-only material', async t => {
+  const f = await fixture(t);
+  await createVibeTaskAdapter().run(f.context);
+  const reviewer = await readFile(path.join(f.resultDirectory, 'vibe-config', 'reviewer-system-prompt.md'), 'utf8');
+  assert.match(reviewer, /agent "standards"/);
+  assert.match(reviewer, /agent "spec"/);
+  assert.match(reviewer, /exactly twice/);
+  assert.match(reviewer, /Never spawn a third subagent/);
+  assert.match(reviewer, /read-only/);
+  assert.match(reviewer, /SLOPIFY_RESULT/);
+  assert.doesNotMatch(reviewer, /Shared harness/, 'the implementer socle is not the reviewer role');
+  const reviewTask = await readFile(path.join(f.resultDirectory, 'vibe-config', 'review.txt'), 'utf8');
+  assert.ok(!reviewTask.includes(f.prompt), 'the ticket prompt never reaches the reviewer');
+  assert.match(reviewTask, /"standards" subagent and the Spec axis to the "spec" subagent/);
+  const patch = path.join(f.resultDirectory, 'vibe-review', 'change.patch');
+  assert.match(await readFile(patch, 'utf8'), /diff --git/, 'the observed change is published for the reviewers');
+  assert.equal((await stat(patch)).mode & 0o077, 0, 'the observed change stays private');
+  assert.match(reviewer, new RegExp(patch.replaceAll('/', '\\/')), 'the reviewer is told where the change is');
 });
 
 for (const [label, unavailable, pattern] of [
@@ -180,6 +255,7 @@ for (const [label, stream, code] of [
     const f = await fixture(t, { stream });
     const result = await createVibeTaskAdapter().run(f.context);
     assert.deepEqual(result.diagnostics.map(diagnostic => diagnostic.code), [code], 'the existing contract, unchanged');
+    assert.equal(f.invocations.length, 1, 'a broken implementer verdict never opens a review');
   });
 }
 
@@ -220,12 +296,12 @@ test('a non-zero headless run is diagnosed with its exit code and observed stder
 test('the exported evidence is copied under the attempt with private permissions', async t => {
   const f = await fixture(t);
   await createVibeTaskAdapter().run(f.context);
-  const output = path.join(f.resultDirectory, 'vibe-output');
+  const output = path.join(f.resultDirectory, 'vibe-output', 'implement');
   const exportPath = path.join(output, 'export.json');
   assert.equal(JSON.parse(await readFile(exportPath, 'utf8')).outcome, 'finished');
   assert.equal((await stat(exportPath)).mode & 0o077, 0);
   assert.equal((await stat(path.join(output, 'session'))).mode & 0o077, 0);
   assert.equal((await stat(path.join(output, 'session', 'meta.json'))).mode & 0o077, 0);
   const copyOut = f.commands.find(args => args[0] === 'cp' && args[1].includes(':'));
-  assert.deepEqual(copyOut?.slice(1), [`${f.context.sandboxName}:/tmp/slopify-vibe-output`, output]);
+  assert.deepEqual(copyOut?.slice(1), [`${f.context.sandboxName}:/tmp/slopify-vibe-output/implement`, output]);
 });
