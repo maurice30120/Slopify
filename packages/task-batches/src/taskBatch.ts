@@ -2,7 +2,7 @@ import { mkdir, readFile, writeFile, rename, stat, rm } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import * as path from 'node:path';
-import { createNodeSubprocessExecutor, assertWorkerPoolSize, inspectLocalProcess, inspectLocalProcessGroup, readLocalProcessIdentity, type SubprocessExecutor, type TaskDiagnostic, type TaskExecutionResult, type TaskExecutor, type TaskExecutionResource, type TaskAgent, type TaskEffort, type TaskWorkerPoolConfig, type TaskWorkerState, type DockerRunSuspension, type TaskRunRuntimeFactory, type LocalAgentRunner } from '@slopify/execution';
+import { AGENT_SELECTION_EVIDENCE, createNodeSubprocessExecutor, assertWorkerPoolSize, inspectLocalProcess, inspectLocalProcessGroup, readLocalProcessIdentity, type SubprocessExecutor, type TaskDiagnostic, type TaskExecutionResult, type TaskExecutor, type TaskExecutionResource, type TaskAgent, type TaskEffort, type TaskRunBudgets, type TaskAgentSelection, type TaskWorkerPoolConfig, type TaskWorkerState, type DockerRunSuspension, type TaskRunRuntimeFactory, type LocalAgentRunner } from '@slopify/execution';
 
 
 
@@ -96,6 +96,11 @@ export interface BatchTaskAttempt extends Partial<TaskExecutionResult> {
   integratedCommit?: string;
   /** Dernière validation d'intégrité du checkpoint de cette tentative. */
   checkpointIntegrity?: CheckpointIntegrity;
+  /**
+   * Sélection effective du runtime, relevée dans les preuves de la tentative : le modèle et le
+   * niveau de raisonnement réellement appliqués, que la traduction de l'effort ne dit pas.
+   */
+  agentSelection?: TaskAgentSelection;
   /** Décision opérateur explicite d'écarter le checkpoint inutilisable de cette tentative (resume-task --discard-checkpoint) ; ses preuves restent conservées. */
   checkpointDiscarded?: { discardedAt: string };
 }
@@ -135,6 +140,11 @@ export interface TaskBatchSnapshot {
   maxConcurrentTasks?: number;
   /** Figée à la création du lot ; absente seulement dans les anciens états persistés. */
   workerPoolConfig?: TaskWorkerPoolConfig;
+  /**
+   * Plafonds du run entier, figés à la création du lot depuis `.slopify/runtime.yaml` et échoés à
+   * l'opérateur ; absents quand le projet n'en déclare aucun, et dans les anciens états persistés.
+   */
+  budgets?: TaskRunBudgets;
   workers?: TaskWorkerState[];
   runId: string;
   repositoryPath: string;
@@ -240,8 +250,13 @@ export class TaskBatchService {
     const missingInputFiles = await this.validateInputFiles(batch.inputFiles ?? [], runBaseCommit);
     if (missingInputFiles.length > 0) throw new TaskBatchValidationError(missingInputFiles);
     let workerPoolConfig: TaskWorkerPoolConfig;
-    try { workerPoolConfig = await loadTaskRuntimeConfig(this.repositoryPath); }
-    catch (error) { throw new TaskBatchValidationError([{ code: 'invalid_runtime_config', path: '.slopify/runtime.yaml',
+    let budgets: TaskRunBudgets | undefined;
+    try {
+      // Les plafonds restent hors de la configuration du pool : ils décrivent le run, pas les workers.
+      const { budgets: declared, ...poolConfig } = await loadTaskRuntimeConfig(this.repositoryPath);
+      workerPoolConfig = poolConfig;
+      budgets = declared;
+    } catch (error) { throw new TaskBatchValidationError([{ code: 'invalid_runtime_config', path: '.slopify/runtime.yaml',
       message: error instanceof Error ? error.message : String(error) }]); }
     // Le mode concerne tout le lot : option CLI prioritaire, puis configuration du projet, puis sandbox.
     const mode = await resolveTaskBatchMode(this.repositoryPath, options.mode);
@@ -258,6 +273,7 @@ export class TaskBatchService {
       version: 1, mode, maxConcurrentTasks: Math.min(this.maxConcurrentTasks, workerPoolConfig.size), workerPoolConfig, workers: [], runId, repositoryPath: this.repositoryPath, status: 'ready', runBaseCommit,
       integrationBranch: `feature/slopify-${runId}`, createdAt: now, updatedAt: now,
       ...(batch.validationCommands ? { validationCommands: batch.validationCommands } : {}),
+      ...(budgets ? { budgets } : {}),
       context: { specFile: frozenSpecFile, specText, batchFile: frozenBatchFile },
       tasks: batch.tasks.map((task) => ({ ...task, status: 'pending' as const, attempts: [] as BatchTaskAttempt[] })), diagnostics: [],
     };
@@ -501,6 +517,7 @@ export class TaskBatchService {
       await this.git.clonePinned(integrationPath, workspacePath, taskBaseCommit);
       const result = await executor.execute({ runId: snapshot.runId, taskId: task.id, attemptId, agent: task.agent,
         ...(task.model ? { model: task.model } : {}), ...(task.effort ? { effort: task.effort } : {}),
+        ...(snapshot.budgets ? { budgets: snapshot.budgets } : {}),
         workspacePath, specFile: snapshot.context.specFile, prompt: task.prompt, taskBaseCommit,
         runBaseCommit: snapshot.runBaseCommit, resultDirectory, signal,
         onResource: async (resource: TaskExecutionResource) => {
@@ -512,6 +529,9 @@ export class TaskBatchService {
         } });
       Object.assign(attempt, result);
       attempt.resourceState = result.resource ? 'retained' : undefined;
+      // La sélection relevée par l'agent est de la preuve, pas un verdict : son absence ne change rien.
+      const selection = await readAgentSelection(resultDirectory);
+      if (selection) attempt.agentSelection = selection;
       if (result.exitCode !== 0 || !result.checkpoint || result.diagnostics.some(d => d.code !== 'codex_evidence_unavailable')) {
         task.status = signal?.aborted ? 'interrupted' : 'failed'; attempt.status = task.status;
       } else { task.status = 'completed'; attempt.status = 'succeeded'; }
@@ -1224,6 +1244,23 @@ export interface TaskBatch {
   tasks: BatchTask[];
 }
 
+/**
+ * Sélection effective publiée par l'adaptateur dans les preuves de la tentative ; `undefined`
+ * quand l'agent n'en produit pas, pour que son absence ne change jamais un verdict.
+ */
+async function readAgentSelection(resultDirectory: string): Promise<TaskAgentSelection | undefined> {
+  let file: Record<string, unknown> | undefined;
+  try {
+    const parsed: unknown = JSON.parse(await readFile(path.join(resultDirectory, AGENT_SELECTION_EVIDENCE), 'utf8'));
+    file = record(parsed) ? parsed : undefined;
+  } catch { return undefined; }
+  const model = typeof file?.model === 'string' && file.model ? file.model : undefined;
+  const reasoningEffort = typeof file?.reasoningEffort === 'string' && file.reasoningEffort ? file.reasoningEffort : undefined;
+  if (model === undefined && reasoningEffort === undefined) return undefined;
+  const source = file?.source === 'export' || file?.source === 'requested' ? file.source : undefined;
+  return { ...(model ? { model } : {}), ...(reasoningEffort ? { reasoningEffort } : {}), ...(source ? { source } : {}) };
+}
+
 /** Point d'entrée record du cycle de vie du pipeline.
  * Garantit un résultat conforme au contrat et signale les entrées ou états qui ne peuvent pas être traités.
  */
@@ -1327,10 +1364,10 @@ function validateBatch(input: unknown): TaskBatch {
     if (effectiveAgent === 'pi' && (task.model !== undefined || task.effort !== undefined)) {
       report('unsupported_pi_settings', at, 'Pi tasks use the configured Pi model and do not accept task-level model or effort overrides.');
     }
-    // Aucun adaptateur Vibe n'existe encore : accepter un modèle ou un effort reviendrait
-    // à promettre un réglage que rien n'honore. Le manifeste le refuse explicitement.
-    if (effectiveAgent === 'vibe' && (task.model !== undefined || task.effort !== undefined)) {
-      report('unsupported_vibe_settings', at, 'Vibe tasks cannot honour a model or effort until a Vibe runtime exists; remove the task-level overrides.');
+    // L'effort est honoré depuis #211 : l'adaptateur le traduit en niveau de raisonnement. Le
+    // modèle reste refusé : aucun adaptateur ne le sélectionne encore, et le promettre serait mentir.
+    if (effectiveAgent === 'vibe' && task.model !== undefined) {
+      report('unsupported_vibe_settings', at, 'Vibe tasks cannot select a model yet; remove the task-level model override.');
     }
     if (!nonempty(task.source)) report('invalid_source', `${at}.source`, 'Expected a nonempty file or issue reference.');
   }
@@ -1354,7 +1391,8 @@ function validateBatch(input: unknown): TaskBatch {
       const raw = task as Record<string, unknown>;
       const agent = (raw.agent === undefined ? defaults.agent : raw.agent) as TaskAgent;
       const model = agent === 'codex' ? raw.model ?? defaults.model : undefined;
-      const effort = agent === 'codex' ? raw.effort ?? defaults.effort : undefined;
+      // L'effort est honoré par Codex et par Vibe ; Pi garde le sien, configuré une fois pour toutes.
+      const effort = agent === 'codex' || agent === 'vibe' ? raw.effort ?? defaults.effort : undefined;
       return {
         id: raw.id as string,
         prompt: raw.prompt as string,

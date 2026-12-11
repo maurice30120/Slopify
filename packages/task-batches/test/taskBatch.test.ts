@@ -146,21 +146,29 @@ test('an unknown agent is refused by naming every accepted agent', async (t) => 
   await assert.rejects(readdir(f.storePath), { code: 'ENOENT' });
 });
 
-test('a Vibe task refuses model and effort until a runtime honours them', async (t) => {
+test('a Vibe task refuses a model it cannot select while it honours its effort', async (t) => {
   const f = await fixture(t);
   await writeFile(path.join(f.root, 'spec.md'), '# Spec');
   await writeFile(f.batchFile, JSON.stringify({
     specFile: 'spec.md',
-    tasks: [{ id: 'vibe-work', agent: 'vibe', model: 'vibe-model', effort: 'high', dependsOn: [], prompt: 'work', source: 'work.md' }],
+    tasks: [{ id: 'vibe-work', agent: 'vibe', model: 'vibe-model', dependsOn: [], prompt: 'work', source: 'work.md' }],
   }));
   await assert.rejects(f.service.run(f.batchFile), (error: unknown) => {
     assert.ok(error instanceof TaskBatchValidationError);
     assert.deepEqual(error.diagnostics.map((diagnostic) => diagnostic.code), ['unsupported_vibe_settings']);
     assert.equal(error.diagnostics[0].path, 'tasks[0]');
-    assert.match(error.diagnostics[0].message, /Vibe/);
+    assert.match(error.diagnostics[0].message, /model/);
     return true;
   });
   await assert.rejects(readdir(f.storePath), { code: 'ENOENT' });
+  // L'effort, lui, est honoré : il est traduit en niveau de raisonnement et figé dans l'état du run.
+  await writeFile(f.batchFile, JSON.stringify({
+    specFile: 'spec.md',
+    defaults: { agent: 'vibe', effort: 'medium' },
+    tasks: [{ id: 'vibe-work', dependsOn: [], prompt: 'work', source: 'work.md' }],
+  }));
+  const declared = await f.service.run(f.batchFile, { execute: false });
+  assert.equal(declared.tasks[0].effort, 'medium', 'a Vibe task keeps the effort it was given');
 });
 
 test('a dependency cycle is refused with the participating task IDs', async (t) => {

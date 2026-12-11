@@ -1,5 +1,5 @@
 import type { SubprocessExecutor } from './subprocess.js';
-import type { TaskAgent, TaskDiagnostic, TaskEffort } from './types.js';
+import type { TaskAgent, TaskDiagnostic, TaskEffort, TaskRunBudgets } from './types.js';
 
 /** L'identité externe de la ressource d'exécution est enregistrée dès sa création, avant l'exécution de l'agent. */
 export interface TaskExecutionResource {
@@ -20,6 +20,8 @@ export interface TaskExecutionRequest {
   agent: TaskAgent;
   model?: string;
   effort?: TaskEffort;
+  /** Plafonds du run entier, quand la configuration figée en déclare ; l'agent les applique à chaque invocation. */
+  budgets?: TaskRunBudgets;
   workspacePath: string;
   specFile: string;
   prompt: string;
