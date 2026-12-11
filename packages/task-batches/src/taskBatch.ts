@@ -1328,7 +1328,7 @@ function validateBatch(input: unknown): TaskBatch {
         report('invalid_default_agent', 'defaults.agent', `Agent must be ${acceptedAgents()}.`);
       }
       if (raw.model !== undefined && !nonempty(raw.model)) {
-        report('invalid_default_model', 'defaults.model', 'Expected a nonempty Codex model name.');
+        report('invalid_default_model', 'defaults.model', 'Expected a nonempty model name or Vibe model alias.');
       }
       if (raw.effort !== undefined && !isTaskEffort(raw.effort)) {
         report('invalid_default_effort', 'defaults.effort', `Effort must be one of: ${TASK_EFFORTS.join(', ')}.`);
@@ -1357,17 +1357,12 @@ function validateBatch(input: unknown): TaskBatch {
     }
     const effectiveAgent = task.agent === undefined ? defaults.agent : task.agent;
     if (!isTaskAgent(effectiveAgent)) report('invalid_agent', `${at}.agent`, `Set agent to ${acceptedAgents()}, either on the task or in defaults.agent.`);
-    if (task.model !== undefined && !nonempty(task.model)) report('invalid_model', `${at}.model`, 'Expected a nonempty Codex model name.');
+    if (task.model !== undefined && !nonempty(task.model)) report('invalid_model', `${at}.model`, 'Expected a nonempty model name or Vibe model alias.');
     if (task.effort !== undefined && !isTaskEffort(task.effort)) {
       report('invalid_effort', `${at}.effort`, `Effort must be one of: ${TASK_EFFORTS.join(', ')}.`);
     }
     if (effectiveAgent === 'pi' && (task.model !== undefined || task.effort !== undefined)) {
       report('unsupported_pi_settings', at, 'Pi tasks use the configured Pi model and do not accept task-level model or effort overrides.');
-    }
-    // L'effort est honoré depuis #211 : l'adaptateur le traduit en niveau de raisonnement. Le
-    // modèle reste refusé : aucun adaptateur ne le sélectionne encore, et le promettre serait mentir.
-    if (effectiveAgent === 'vibe' && task.model !== undefined) {
-      report('unsupported_vibe_settings', at, 'Vibe tasks cannot select a model yet; remove the task-level model override.');
     }
     if (!nonempty(task.source)) report('invalid_source', `${at}.source`, 'Expected a nonempty file or issue reference.');
   }
@@ -1390,7 +1385,11 @@ function validateBatch(input: unknown): TaskBatch {
     tasks: input.tasks.map((task) => {
       const raw = task as Record<string, unknown>;
       const agent = (raw.agent === undefined ? defaults.agent : raw.agent) as TaskAgent;
-      const model = agent === 'codex' ? raw.model ?? defaults.model : undefined;
+      // Le modèle d'une tâche Vibe est un alias Vibe, et l'alias d'un autre runner n'est jamais
+      // hérité : seul un défaut écrit pour Vibe lui est destiné, sinon la tâche partirait sur un
+      // modèle qu'elle n'a pas demandé. Codex garde son héritage, Pi garde sa configuration.
+      const model = agent === 'codex' ? raw.model ?? defaults.model
+        : agent === 'vibe' ? raw.model ?? (defaults.agent === 'vibe' ? defaults.model : undefined) : undefined;
       // L'effort est honoré par Codex et par Vibe ; Pi garde le sien, configuré une fois pour toutes.
       const effort = agent === 'codex' || agent === 'vibe' ? raw.effort ?? defaults.effort : undefined;
       return {

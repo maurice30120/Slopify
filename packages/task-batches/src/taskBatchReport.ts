@@ -1,11 +1,31 @@
 import * as path from 'node:path';
 import type { TaskBatchSnapshot, TaskBatchDiagnostic, BatchTaskState } from './taskBatch.js';
 import type { ActivitySignal } from '@slopify/activity';
-import type { TaskRunBudgets } from '@slopify/execution';
+import type { TaskAgent, TaskEffort, TaskRunBudgets } from '@slopify/execution';
 import type { TaskWorkerPoolConfig, TaskWorkerState, TaskWorkerStatus } from '@slopify/execution-sandbox';
 
 /** Durable task status tally; every manifest task is counted exactly once. */
 type BatchTaskCounts = Record<BatchTaskState['status'], number>;
+
+/**
+ * Runtime et modèle d'une tâche, nommés ensemble : le modèle observé dans les preuves de la
+ * tentative prime sur celui que la tâche déclare, et le déclaré n'est nommé que s'il diffère de
+ * celui qui a servi. La sélection relevée par l'agent (#211) en est la seule source.
+ */
+export interface BatchTaskSelectionView {
+  /** Runner qui a exécuté la tâche. */
+  runtime: TaskAgent;
+  /** Alias ou modèle qui a servi, à défaut celui que la tâche déclare. */
+  model?: string;
+  /** Modèle déclaré par la tâche, présent seulement quand il diffère de celui qui a servi. */
+  declaredModel?: string;
+  /** Effort demandé par la tâche, quand elle en déclare un. */
+  effort?: TaskEffort;
+  /** Niveau de raisonnement effectivement appliqué, relevé dans les preuves. */
+  reasoningEffort?: string;
+  /** Provenance du niveau de raisonnement : observé, ou celui demandé à l'invocation. */
+  source?: 'export' | 'requested';
+}
 
 export interface BatchIssue extends TaskBatchDiagnostic {
   severity: 'info' | 'warning' | 'error';
@@ -103,6 +123,22 @@ function workerPoolView(snapshot: TaskBatchSnapshot): BatchWorkerPoolView | unde
     occupancy,
     replacements: replacementTotal(views),
     workers: views,
+  };
+}
+
+/** Runtime, modèle et effort d'une tâche ; le rapport texte et le rapport JSON en dérivent tous deux. */
+function taskSelection(task: BatchTaskState): BatchTaskSelectionView {
+  const observed = task.attempts.at(-1)?.agentSelection;
+  const model = observed?.model ?? task.model;
+  const declaredModel = observed?.model !== undefined && task.model !== undefined && task.model !== observed.model
+    ? task.model : undefined;
+  return {
+    runtime: task.agent,
+    ...(model ? { model } : {}),
+    ...(declaredModel ? { declaredModel } : {}),
+    ...(task.effort ? { effort: task.effort } : {}),
+    ...(observed?.reasoningEffort ? { reasoningEffort: observed.reasoningEffort } : {}),
+    ...(observed?.source ? { source: observed.source } : {}),
   };
 }
 
@@ -410,7 +446,10 @@ export function taskBatchReport(snapshot: TaskBatchSnapshot, storePath?: string,
     });
   }
   const workerPool = workerPoolView(snapshot);
-  return { ...snapshot, progress, issues, nextActions, reliability: reliabilityView(snapshot, counts, workerPool),
+  // Le rapport JSON nomme le runtime et le modèle de chaque tâche, comme le rapport texte : la
+  // tâche déclarée reste entière, la sélection effective s'ajoute à côté.
+  const tasks = snapshot.tasks.map(task => ({ ...task, selection: taskSelection(task) }));
+  return { ...snapshot, tasks, progress, issues, nextActions, reliability: reliabilityView(snapshot, counts, workerPool),
     ...(workerPool ? { workerPool } : {}), ...(activitySignals?.length ? { activitySignals } : {}) };
 }
 
@@ -496,8 +535,13 @@ export function displayCommand(command: string[]): string {
 
 function taskDetails(task: BatchTaskState): string[] {
   const attempt = task.attempts.at(-1);
-  // Le runtime est nommé explicitement ; le modèle et l'effort restent facultatifs.
-  const config = [`runtime ${task.agent}`, task.model, task.effort ? `effort ${task.effort}` : undefined].filter(Boolean).join(', ');
+  // Le runtime et le modèle qui a servi sont nommés côte à côte ; l'effort déclaré les complète.
+  const selection = taskSelection(task);
+  const model = selection.model === undefined ? undefined
+    : selection.declaredModel === undefined ? `model ${selection.model}`
+      : `model ${selection.model} (declared ${selection.declaredModel})`;
+  const config = [`runtime ${selection.runtime}`, model, selection.effort ? `effort ${selection.effort}` : undefined]
+    .filter(Boolean).join(', ');
   const lines = [`${task.id}: ${task.status} (${config})${attempt ? ` — attempt ${task.attempts.length}: ${attempt.attemptId}` : ''}`];
   if (task.blockedBy?.length) lines.push(`  Blocked by: ${task.blockedBy.join(', ')}`);
   if (attempt?.exitCode !== undefined) lines.push(`  Agent exit code: ${attempt.exitCode}`);
@@ -511,14 +555,12 @@ function taskDetails(task: BatchTaskState): string[] {
   if (attempt?.resource) lines.push(`  Sandbox: ${attempt.resource.sandboxName} (${attempt.resourceState ?? 'unknown'})`);
   if (attempt?.resource?.workerId) lines.push(`  Worker: ${attempt.resource.workerId}`);
   if (attempt?.resource?.worktreePath) lines.push(`  Worktree: ${attempt.resource.worktreePath}`);
-  // La sélection effective complète le modèle et l'effort déclarés : c'est elle qui a servi.
-  const selection = attempt?.agentSelection;
-  if (selection) {
-    const facts = [selection.model, selection.reasoningEffort ? `reasoning ${selection.reasoningEffort}` : undefined]
-      .filter(Boolean).join(', ');
+  // Le niveau de raisonnement ne double pas le modèle déjà nommé : la ligne ne dit que ce que
+  // l'en-tête de la tâche ne peut pas dire, et d'où vient la valeur.
+  if (selection.reasoningEffort) {
     const origin = selection.source === 'export' ? ' (observed in the export)'
       : selection.source === 'requested' ? ' (as requested)' : '';
-    lines.push(`  Agent selection: ${facts}${origin}`);
+    lines.push(`  Agent selection: reasoning ${selection.reasoningEffort}${origin}`);
   }
   return lines;
 }

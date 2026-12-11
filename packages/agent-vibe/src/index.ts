@@ -4,7 +4,7 @@ import type { TaskAgentAdapter, TaskAgentContext } from '@slopify/execution';
 import { failure, lastAssistantMessage, restrictEvidence, REVIEW_AXES, runVibeAttempt, stoppedPhase, VIBE_CONFIG_FILE } from './attempt.js';
 import type { VibeAttemptEnvironment } from './attempt.js';
 
-export { IMPLEMENTER_PROMPT, REVIEW_AXES, REVIEWER_PROMPT, runVibeAttempt, stoppedPhase, restrictEvidence, TASK_PROMPT, VIBE_CONFIG_FILE } from './attempt.js';
+export { IMPLEMENTER_PROMPT, REVIEW_AXES, REVIEWER_PROMPT, runVibeAttempt, stoppedPhase, restrictEvidence, TASK_PROMPT, VIBE_CONFIG_FILE, VIBE_UNKNOWN_MODEL } from './attempt.js';
 export type { PhaseOutcome, PhaseResult, ReviewAxis, VibeAttemptEnvironment, VibeAttemptTask, VibePaths } from './attempt.js';
 
 /** Image déclarative du worker Vibe ; `workers.image` de `.slopify/runtime.yaml` la remplace. */
@@ -38,7 +38,8 @@ export function createVibeTaskAdapter(): TaskAgentAdapter {
       // applique à chaque invocation, identiquement en sandbox et sur l'hôte (#211).
       return runVibeAttempt({ taskId: context.taskId, attemptId: context.attemptId, prompt: context.prompt,
         taskBaseCommit: context.taskBaseCommit, runBaseCommit: context.runBaseCommit,
-        ...(context.effort ? { effort: context.effort } : {}), ...(context.budgets ? { budgets: context.budgets } : {}) },
+        ...(context.model ? { model: context.model } : {}), ...(context.effort ? { effort: context.effort } : {}),
+        ...(context.budgets ? { budgets: context.budgets } : {}) },
       sandboxEnvironment(context));
     },
   };

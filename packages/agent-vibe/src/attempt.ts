@@ -58,6 +58,8 @@ export interface VibeAttemptTask {
   prompt: string;
   taskBaseCommit: string;
   runBaseCommit: string;
+  /** Alias Vibe déclaré par la tâche, passé en `--model` à chaque session neuve. */
+  model?: string;
   /** Effort déclaré par la tâche, traduit en niveau de raisonnement à l'ouverture de session. */
   effort?: TaskEffort;
   /** Plafonds du run entier, appliqués à chaque invocation, corrections et revues comprises. */
@@ -193,7 +195,7 @@ async function implement(task: VibeAttemptTask, environment: VibeAttemptEnvironm
     '--workdir', environment.paths.workspace,
     // `--thinking` n'est appliqué qu'à une session neuve : une correction reprend la conversation
     // ouverte au niveau de la tâche, et l'effort reste donc figé pour toute la tentative.
-    ...thinkingArgs(task, rejection === undefined),
+    ...thinkingArgs(task, rejection === undefined), ...modelArgs(task, rejection === undefined),
     ...(rejection === undefined ? ['--session-id', sessionId] : ['--resume', sessionId]), ...budgetArgs(task.budgets),
     '--auto-approve', '--trust'];
   const collected = await environment.runPhase(name, args);
@@ -206,7 +208,7 @@ async function implement(task: VibeAttemptTask, environment: VibeAttemptEnvironm
   }
   // La sélection effective est relevée sur la session qui ouvre la conversation : c'est elle que
   // les corrections reprennent, et `--thinking` ne peut plus la changer ensuite.
-  if (phase === 1) await recordSelection(environment.resultDirectory, name, task.effort);
+  if (phase === 1) await recordSelection(environment.resultDirectory, name, task);
   if (observed.sessionId !== sessionId) {
     return phaseFailure('vibe_session_mismatch',
       `Vibe ran session ${observed.sessionId} while the attempt started ${sessionId}; the durable identity is contradicted.`,
@@ -233,7 +235,8 @@ async function review(task: VibeAttemptTask, environment: VibeAttemptEnvironment
     '--output', 'streaming', '--output-dir', path.join(environment.paths.output, name),
     // Une revue ouvre une session neuve à chaque cycle : le niveau de la tâche s'y applique, et
     // les plafonds du run la bornent comme l'implémentation.
-    '--workdir', environment.paths.workspace, ...thinkingArgs(task, true), ...budgetArgs(task.budgets),
+    '--workdir', environment.paths.workspace, ...thinkingArgs(task, true), ...modelArgs(task, true),
+    ...budgetArgs(task.budgets),
     '--auto-approve', '--trust'];
   const collected = await environment.runPhase(name, args);
   if (collected.diagnostics.length) return { result: collected, cycle: unknownCycle(cycle) };
@@ -289,6 +292,13 @@ async function exported(resultDirectory: string, name: string):
 export async function stoppedPhase(resultDirectory: string, name: string, exitCode: number, stderr: string,
   observed: { message: string; stream: string }): Promise<PhaseOutcome> {
   const phase = await exported(resultDirectory, name);
+  // Un alias de modèle inconnu est refusé avant tout appel modèle : la cause est nommée, et la
+  // liste des alias acceptés est celle que Vibe imprime, jamais une liste inventée par Slopify.
+  const refusal = unknownModelRefusal(stderr);
+  if (refusal) {
+    return { exitCode, report: [observed.message, refusal, `Evidence: ${phase.exportPath}`].filter(Boolean).join('\n\n'),
+      diagnostics: [{ code: VIBE_UNKNOWN_MODEL, message: refusal }], message: observed.message, stream: observed.stream };
+  }
   const outcome = typeof phase.export?.outcome === 'string' ? phase.export.outcome : undefined;
   const limited = outcome === undefined ? undefined : VIBE_OUTCOME_CODES[outcome];
   const observedFailure = `Vibe exited with code ${exitCode}: ${lastLine(stderr) || 'no failure was written to stderr.'}`
@@ -305,21 +315,44 @@ export async function stoppedPhase(resultDirectory: string, name: string, exitCo
  * Publie la sélection effective de la tentative, relevée dans les exports de la phase : le modèle
  * et le niveau de raisonnement que la session a réellement enregistrés. Le niveau est *lu*, jamais
  * re-déduit de l'effort (la traduction n'est pas injective), et une valeur que l'export ne prouve
- * pas est nommée comme demandée plutôt que présentée comme observée.
+ * pas est nommée comme demandée plutôt que présentée comme observée. L'alias passé en `--model`
+ * est ainsi durable même quand l'export ne l'imprime pas.
  */
-async function recordSelection(resultDirectory: string, name: string, effort: TaskEffort | undefined): Promise<void> {
+async function recordSelection(resultDirectory: string, name: string, task: VibeAttemptTask): Promise<void> {
   const directory = path.join(resultDirectory, 'vibe-output', name);
   const summary = record(await json(path.join(directory, 'session', 'listing-summary.json')));
   const metadata = record(summary?.metadata);
   const config = record(record(await json(path.join(directory, 'export.json')))?.config);
-  const model = text(metadata?.active_model) ?? text(config?.active_model);
+  const observedModel = text(metadata?.active_model) ?? text(config?.active_model);
+  const model = observedModel ?? task.model;
   const observed = text(metadata?.reasoning_effort);
-  const requested = effort ? VIBE_THINKING_LEVELS[effort] : undefined;
+  const requested = task.effort ? VIBE_THINKING_LEVELS[task.effort] : undefined;
   const reasoningEffort = observed ?? requested;
   if (model === undefined && reasoningEffort === undefined) return;
+  // La provenance décrit le niveau de raisonnement (contrat TaskAgentSelection) : un niveau que
+  // l'export ne prouve pas est nommé comme demandé, jamais comme observé.
+  const source = observed === undefined ? 'requested' : 'export';
   const selection = { ...(model === undefined ? {} : { model }),
-    ...(reasoningEffort === undefined ? {} : { reasoningEffort }), source: observed === undefined ? 'requested' : 'export' };
+    ...(reasoningEffort === undefined ? {} : { reasoningEffort }), source };
   await writeFile(path.join(resultDirectory, AGENT_SELECTION_EVIDENCE), JSON.stringify(selection, null, 2), { mode: 0o600 });
+}
+
+/** Diagnostic d'un alias de modèle que Vibe ne connaît pas : nommé, jamais remplacé en silence. */
+export const VIBE_UNKNOWN_MODEL = 'vibe_unknown_model';
+
+/**
+ * Message d'un alias refusé, ou `undefined` quand Vibe n'a pas refusé de modèle. Vibe nomme
+ * l'alias et la liste des alias déclarés : les deux sont repris tels quels, la liste multi-lignes
+ * étant repliée en une seule ligne lisible. Un alias Vibe porte des points (`mistral-medium-3.5`),
+ * donc l'alias est capturé jusqu'au `. Available:` qui le termine, jamais sur la première espace.
+ */
+function unknownModelRefusal(stderr: string): string | undefined {
+  const refused = /Unknown model: (.+?)\.?\s*Available: ([\s\S]*)/.exec(stderr);
+  if (!refused) return undefined;
+  const [, alias, available] = refused;
+  const list = available.trim().replace(/\s*\r?\n\s*/g, ' ');
+  return `Vibe refused the model alias "${alias}" before any model call: Unknown model: ${alias}. `
+    + `Available: ${list}. Declare the task model as one of the aliases Vibe lists.`;
 }
 
 /** Contenu JSON d'un fichier de preuve, ou `undefined` quand il est absent ou illisible. */
@@ -343,6 +376,17 @@ function text(value: unknown): string | undefined {
 function thinkingArgs(task: VibeAttemptTask, freshSession: boolean): string[] {
   if (!task.effort || !freshSession) return [];
   return ['--thinking', VIBE_THINKING_LEVELS[task.effort]];
+}
+
+/**
+ * Alias de modèle demandé par la tâche, passé à chaque session neuve : Vibe n'applique `--model`
+ * qu'à l'ouverture d'une session, donc une correction garde celui que sa conversation a démarré
+ * avec. Un alias inconnu n'est jamais remplacé par le modèle actif : Vibe sort en erreur et le
+ * diagnostic le nomme (voir `stoppedPhase`).
+ */
+function modelArgs(task: VibeAttemptTask, freshSession: boolean): string[] {
+  if (!task.model || !freshSession) return [];
+  return ['--model', task.model];
 }
 
 /**

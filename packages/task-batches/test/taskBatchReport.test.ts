@@ -57,6 +57,35 @@ test('status and report name the runtime of every task, without inventing a mode
   }
 });
 
+test('status and report name the model each task used beside its runtime, in text and JSON', () => {
+  const pi = task('pi-part', 'succeeded'); pi.agent = 'pi';
+  const codex = task('codex-part', 'succeeded'); codex.model = 'gpt-6-luna'; codex.effort = 'medium';
+  const vibe = task('vibe-part', 'succeeded'); vibe.agent = 'vibe'; vibe.model = 'mistral-large-4-0'; vibe.effort = 'high';
+  vibe.attempts.push({ attemptId: 'attempt', taskBaseCommit: 'base', status: 'succeeded', exitCode: 0,
+    agentSelection: { model: 'mistral-large-4-0', reasoningEffort: 'high', source: 'export' } });
+  // La session a réellement servi un autre alias que celui déclaré : les deux sont nommés.
+  const swapped = task('vibe-swapped', 'succeeded'); swapped.agent = 'vibe'; swapped.model = 'mistral-medium-3.5';
+  swapped.attempts.push({ attemptId: 'attempt', taskBaseCommit: 'base', status: 'succeeded', exitCode: 0,
+    agentSelection: { model: 'mistral-large-4-0', source: 'export' } });
+  const snapshot = state([pi, codex, vibe, swapped]);
+  const report = taskBatchReport(snapshot);
+  assert.deepEqual(report.tasks.map(task => task.selection), [
+    { runtime: 'pi' },
+    { runtime: 'codex', model: 'gpt-6-luna', effort: 'medium' },
+    { runtime: 'vibe', model: 'mistral-large-4-0', effort: 'high', reasoningEffort: 'high', source: 'export' },
+    { runtime: 'vibe', model: 'mistral-large-4-0', declaredModel: 'mistral-medium-3.5', source: 'export' },
+  ]);
+  const text = formatTaskBatchReport(snapshot);
+  const lines = text.split('\n');
+  for (const line of ['pi-part: succeeded (runtime pi)', 'codex-part: succeeded (runtime codex, model gpt-6-luna, effort medium)',
+    'vibe-part: succeeded (runtime vibe, model mistral-large-4-0, effort high)',
+    'vibe-swapped: succeeded (runtime vibe, model mistral-large-4-0 (declared mistral-medium-3.5))']) {
+    assert.ok(lines.some(candidate => candidate.startsWith(line)), line);
+  }
+  // Le modèle ne double pas la ligne de sélection : elle ne garde que le niveau et sa provenance.
+  assert.ok(lines.includes('  Agent selection: reasoning high (observed in the export)'));
+});
+
 test('manual conflict status gives the resolution workspace and the precise validation command', () => {
   const snapshot = state([task('conflict', 'conflicted')]); snapshot.status = 'conflicted';
   snapshot.conflict = { taskId: 'conflict', attemptId: 'attempt', taskBaseCommit: 'base', currentCommit: 'current', incomingCommit: 'incoming', files: ['src/a.ts'], output: 'conflict' };

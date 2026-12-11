@@ -29,8 +29,9 @@ export async function runVibeLocal(request: LocalAgentRunRequest): Promise<Local
     prompt: request.prompt,
     taskBaseCommit: request.taskBaseCommit,
     runBaseCommit: request.runBaseCommit,
-    // L'effort et les plafonds du run sont les mêmes qu'en sandbox : le moteur de phases les
-    // applique aux mêmes invocations, seul le transport change (#211).
+    // L'alias de modèle, l'effort et les plafonds du run sont les mêmes qu'en sandbox : le moteur
+    // de phases les applique aux mêmes invocations, seul le transport change (#211, #214).
+    ...(request.model ? { model: request.model } : {}),
     ...(request.effort ? { effort: request.effort } : {}),
     ...(request.budgets ? { budgets: request.budgets } : {}),
   }, localEnvironment(request));

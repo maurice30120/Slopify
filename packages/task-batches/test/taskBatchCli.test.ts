@@ -187,20 +187,47 @@ test('execution announces its run and progress on stderr while stdout remains on
   assert.ok(Array.isArray(final.nextActions));
 });
 
-test('status names the runtime of each task in both text and JSON output', async () => {
+test('status names the runtime and the model of each task in both text and JSON output', async () => {
   const durable = durableRun();
   durable.tasks = [
-    { id: 'vibe-work', status: 'failed', dependsOn: [], agent: 'vibe', prompt: 'vibe', source: 'vibe.md', attempts: [] },
-    { id: 'codex-work', status: 'pending', dependsOn: ['vibe-work'], agent: 'codex', prompt: 'codex', source: 'codex.md', attempts: [] },
+    { id: 'vibe-work', status: 'failed', dependsOn: [], agent: 'vibe', model: 'mistral-large-4-0', prompt: 'vibe', source: 'vibe.md',
+      attempts: [{ attemptId: 'attempt', taskBaseCommit: 'base', status: 'failed', exitCode: 0,
+        diagnostics: [{ code: 'vibe_unknown_model', message: 'Vibe refused the alias' }],
+        agentSelection: { model: 'mistral-medium-3.5', reasoningEffort: 'high', source: 'export' } }] },
+    { id: 'codex-work', status: 'pending', dependsOn: ['vibe-work'], agent: 'codex', model: 'gpt-6-luna', prompt: 'codex', source: 'codex.md', attempts: [] },
   ];
   const text = output();
   assert.equal(await runTaskBatchCli(['status', durable.runId], text, '/repo', () => service(durable)), 0);
-  assert.ok(text.messages[0].split('\n').includes('vibe-work: failed (runtime vibe)'));
-  assert.ok(text.messages[0].split('\n').includes('codex-work: pending (runtime codex)'));
+  const lines = text.messages[0].split('\n');
+  assert.ok(lines.includes('vibe-work: failed (runtime vibe, model mistral-medium-3.5 (declared mistral-large-4-0)) — attempt 1: attempt'),
+    'the task line names the runtime and the model that served, with the declared one when it differs');
+  assert.ok(lines.includes('codex-work: pending (runtime codex, model gpt-6-luna)'));
   const json = output();
   assert.equal(await runTaskBatchCli(['status', durable.runId, '--json'], json, '/repo', () => service(durable)), 0);
-  assert.deepEqual(JSON.parse(json.messages[0]).tasks.map((item: { id: string; agent: string }) => ({ id: item.id, agent: item.agent })),
-    [{ id: 'vibe-work', agent: 'vibe' }, { id: 'codex-work', agent: 'codex' }]);
+  assert.deepEqual(JSON.parse(json.messages[0]).tasks.map((item: { id: string; selection: unknown }) => ({ id: item.id, selection: item.selection })),
+    [{ id: 'vibe-work', selection: { runtime: 'vibe', model: 'mistral-medium-3.5', declaredModel: 'mistral-large-4-0', reasoningEffort: 'high', source: 'export' } },
+      { id: 'codex-work', selection: { runtime: 'codex', model: 'gpt-6-luna' } }]);
+});
+
+test('execution progress names the runtime and the model of every task as the report does', async () => {
+  const durable = durableRun();
+  durable.status = 'succeeded';
+  durable.tasks = [
+    { id: 'pi-part', status: 'succeeded', dependsOn: [], agent: 'pi', prompt: 'pi', source: 'pi.md', attempts: [] },
+    { id: 'vibe-part', status: 'succeeded', dependsOn: ['pi-part'], agent: 'vibe', model: 'mistral-large-4-0', effort: 'high',
+      prompt: 'vibe', source: 'vibe.md',
+      attempts: [{ attemptId: 'attempt', taskBaseCommit: 'base', status: 'succeeded', exitCode: 0,
+        agentSelection: { model: 'mistral-medium-3.5', reasoningEffort: 'high', source: 'export' } }] },
+  ];
+  const sink = output();
+  const code = await runTaskBatchCli(['run', 'batch'], sink, '/repo', options => ({
+    ...service(durable), run: async () => { options.onUpdate?.(durable); return durable; },
+  }));
+  assert.equal(code, 0);
+  assert.ok(sink.errors.some(line => line.includes('pi-part: succeeded (runtime pi)')), 'the Pi runtime is named');
+  assert.ok(sink.errors.some(line => line.includes(
+    'vibe-part: succeeded (runtime vibe, model mistral-medium-3.5, effort high)')),
+  'the Vibe runtime and the model that served are named, as in the report');
 });
 
 test('generic command errors are machine-readable with --json', async () => {

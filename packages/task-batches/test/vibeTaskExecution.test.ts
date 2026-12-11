@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import test from 'node:test';
 import type { SubprocessExecutor, SubprocessResult } from '@slopify/execution';
+import { formatTaskBatchReport } from '@slopify/task-batches';
 
 /** Clé factice exportée dans l'environnement : aucune preuve persistée ne doit la contenir. */
 const SENTINEL_KEY = 'sk-slopify-sentinel-209';
@@ -40,6 +41,8 @@ interface FakeVibe {
   reviews?: readonly FakeReview[];
   /** Le revieweur réutilise l'identité de l'implémenteur au lieu d'ouvrir une session neuve. */
   reviewSession?: 'implementer';
+  /** Alias que Vibe refuse avant tout appel modèle, exactement comme la CLI le fait. */
+  unknownModel?: string;
 }
 
 /** Une revue indépendante simulée : ce que la session revieweur prouve et le verdict qu'elle rend. */
@@ -178,6 +181,14 @@ async function fixture(t: { after(fn: () => Promise<void>): void }, options: Fak
       if (a.some(value => value.includes('vibe --version'))) return probe();
       if (a.includes('vibe')) {
         launched.push(a);
+        // Vibe refuse un alias inconnu au démarrage : rien n'est écrit dans le répertoire de sortie.
+        const requestedModel = a.includes('--model') ? a[a.indexOf('--model') + 1] : undefined;
+        if (options.unknownModel !== undefined && requestedModel === options.unknownModel) {
+          return { exitCode: 1, stdout: '', stderr: 'Reading API keys from the macOS Keychain '
+            + '(set them as environment variables to skip this)\n'
+            + `Error: Unknown model: ${requestedModel}. Available: codestal-mini-2, deepseek-v4-1-flash-1017,\n`
+            + 'devstral-small, local\n' };
+        }
         // Une session revieweur est neuve : ni `--session-id` ni `--resume`. La chaîne implémenteur
         // démarre sous un identifiant généré puis le reprend à chaque correction.
         const resuming = a.includes('--resume');
@@ -283,6 +294,47 @@ test('one Vibe task publishes a durable checkpoint, its raw streams, its report 
   }
   assert.equal(f.calls.some(a => a.some(value => value.includes(SENTINEL_KEY))), false,
     'the credential never travels on a command line');
+});
+
+test('a Vibe task opens every new session on its model alias, and a correction keeps its own', async t => {
+  const f = await fixture(t, { reviews: [{ verdict: 'rejected' }, { axes: ['standards', 'spec'] }] });
+  await writeFile(f.batchFile, JSON.stringify({
+    specFile: 'spec.md',
+    tasks: [{ id: 'vibe-work', prompt: f.prompt, agent: 'vibe', model: 'mistral-large-4-0', effort: 'high', source: '01.md', dependsOn: [] }],
+  }));
+  const state = await f.service().run(f.batchFile);
+  assert.equal(state.status, 'succeeded');
+  assert.equal(state.tasks[0].model, 'mistral-large-4-0', 'the manifest keeps the alias the task declared');
+  assert.deepEqual(f.launched.map(argv => argv.includes('--resume') ? 'correction'
+    : argv.includes('--session-id') ? 'implement' : 'review'),
+  ['implement', 'review', 'correction', 'review'], 'a rejection reopens the conversation, then a fresh review');
+  for (const invocation of f.launched.filter(argv => !argv.includes('--resume'))) {
+    assert.equal(invocation[invocation.indexOf('--model') + 1], 'mistral-large-4-0',
+      'each new session is opened on the declared alias');
+  }
+  const correction = f.launched.find(argv => argv.includes('--resume'))!;
+  assert.ok(!correction.includes('--model'),
+    'Vibe applies --model to new sessions only: the correction keeps the model its session started with');
+});
+
+test('an unknown model alias fails the attempt by naming the alias and the aliases Vibe accepts', async t => {
+  // Un alias Vibe porte des points : le diagnostic doit le nommer en entier, pas le tronquer.
+  const f = await fixture(t, { unknownModel: 'mistral-medium-3.6' });
+  await writeFile(f.batchFile, JSON.stringify({
+    specFile: 'spec.md',
+    tasks: [{ id: 'vibe-work', prompt: f.prompt, agent: 'vibe', model: 'mistral-medium-3.6', source: '01.md', dependsOn: [] }],
+  }));
+  const state = await f.service().run(f.batchFile);
+  assert.equal(state.status, 'failed', 'an alias Vibe does not know is never a silent fallback');
+  const attempt = state.tasks[0].attempts[0];
+  assert.equal(attempt.exitCode, 1, 'the attempt keeps the exit code Vibe produced');
+  assert.deepEqual(attempt.diagnostics?.map(diagnostic => diagnostic.code), ['vibe_unknown_model']);
+  const [diagnostic] = attempt.diagnostics!;
+  assert.match(diagnostic.message, /"mistral-medium-3\.6"/, 'the diagnostic names the whole alias it refused');
+  assert.match(diagnostic.message,
+    /Available: codestal-mini-2, deepseek-v4-1-flash-1017, devstral-small, local\./,
+    'the alias list is forwarded from Vibe verbatim, never invented');
+  assert.match(formatTaskBatchReport(state), /vibe_unknown_model/, 'the operator report names the same cause');
 });
 
 test('the Vibe capability probe refuses a writable workflow resource before any model call', async t => {

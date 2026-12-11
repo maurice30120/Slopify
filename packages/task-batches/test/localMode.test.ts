@@ -432,6 +432,28 @@ test('a mixed local Pi and Vibe batch names both runtimes in the report', { time
   assert.match(report, /vibe-part: succeeded \(runtime vibe\)/, 'and so is the Vibe runtime');
 });
 
+test('a local Vibe task receives its model alias as --model and the report names it', { timeout: 20000 }, async t => {
+  const f = await localFixture(t, [task('vibe-work', 'vibe')]);
+  await writeFile(f.batchFile, JSON.stringify({ specFile: 'spec.md', tasks: [
+    { id: 'vibe-work', agent: 'vibe', model: 'mistral-large-4-0', dependsOn: [], prompt: 'vibe-work', source: 'vibe-work.md' }] }));
+  const fake = await fakeVibeBinary(f.root);
+  const state = await withPath(fake.bin, () => local(f).run(f.batchFile, { mode: 'local' }));
+  assert.equal(state.status, 'succeeded');
+  const invocations = await viewInvocations(fake.log);
+  assert.deepEqual(invocations.map(invocation => invocation.phase), ['implement', 'review'],
+    'the implementer opens one session and the independent review opens another');
+  for (const invocation of invocations) {
+    assert.equal(invocation.argv[invocation.argv.indexOf('--model') + 1], 'mistral-large-4-0',
+      'the host runs the same invocation as the sandbox, alias included');
+  }
+  // Cette session n'exporte aucun modèle : l'alias demandé est nommé comme demandé, pas observé.
+  assert.deepEqual(state.tasks[0].attempts[0].agentSelection,
+    { model: 'mistral-large-4-0', source: 'requested' },
+    'the alias that opened the session is durable, with the provenance of the value');
+  assert.match(formatTaskBatchReport(state), /vibe-work: succeeded \(runtime vibe, model mistral-large-4-0\)/,
+    'the report names the runtime and the model of the task');
+});
+
 test('a local Vibe rejection opens a correction cycle in the same conversation', { timeout: 20000 }, async t => {
   const f = await localFixture(t, [task('vibe-work', 'vibe')]);
   const fake = await fakeVibeBinary(f.root, { reviews: [
