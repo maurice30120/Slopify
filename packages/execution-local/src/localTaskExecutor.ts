@@ -11,7 +11,7 @@ export { readLocalProcessIdentity, inspectLocalProcess, inspectLocalProcessGroup
 export type { LocalProcessIdentity, LocalProcessLiveness } from './localProcessIdentity.js';
 
 
-import { agentOutcomeDiagnostics } from '@slopify/execution';
+import { agentOutcomeDiagnostics, agentRuntimeUnavailable } from '@slopify/execution';
 
 export interface LocalTaskExecutorOptions {
   executor?: SubprocessExecutor;
@@ -78,6 +78,15 @@ export class LocalTaskExecutor implements TaskExecutor {
     const clonePath = request.workspacePath;
     const contextPath = path.join(request.resultDirectory, 'context');
     let attemptIdentity: LocalProcessIdentity | undefined;
+    // Un agent sans runtime local échoue ici, avant tout clone et avant tout agent :
+    // il n'hérite jamais silencieusement du chemin d'un autre agent.
+    if (!localRuntime(request.agent)) {
+      const diagnostic = agentRuntimeUnavailable(request.agent);
+      diagnostics.push(diagnostic);
+      appendFileSync(stderrPath, diagnostic.message + '\n');
+      await writeFile(reportPath, 'Execution failed: ' + diagnostic.message, { mode: 0o600 });
+      return { exitCode: 1, stdoutPath, stderrPath, reportPath, diagnostics };
+    }
     try {
       const head = (await this.requireGit(clonePath, ['rev-parse', 'HEAD'], request.signal)).trim();
       if (head !== request.taskBaseCommit) throw new Error(`Clone baseline mismatch: expected ${request.taskBaseCommit}, got ${head}.`);
@@ -359,24 +368,38 @@ async function runPiLocal(request: LocalAgentRunRequest): Promise<LocalAgentRunR
   return { exitCode: run.exitCode, report: reports.join('\n\n') || run.stdout || run.stderr, diagnostics };
 }
 
+/** Invocation locale d'un agent ; absente tant qu'aucun runtime n'existe pour cet agent. */
+type LocalAgentRuntime = (request: LocalAgentRunRequest) => Promise<LocalAgentRunResult>;
+
+/** Dispatch explicite du runtime local : un agent sans implémentation n'a pas de chemin. */
+function localRuntime(agent: TaskAgent): LocalAgentRuntime | undefined {
+  return agent === 'pi' ? runPiLocal : agent === 'codex' ? runCodexLocal : undefined;
+}
+
 function createLocalAgentRunner(): LocalAgentRunner {
   return async request => {
-    if (request.agent === 'pi') return runPiLocal(request);
-    const harness = await readFile(path.join(request.contextPath, 'harness.txt'), 'utf8');
-    const codexArgs = ['exec', '--dangerously-bypass-approvals-and-sandbox', '--json'];
-    if (request.model) codexArgs.push('--model', request.model);
-    if (request.effort) codexArgs.push('-c', `model_reasoning_effort=${request.effort}`);
-    codexArgs.push('-c', `developer_instructions=${JSON.stringify(harness)}`, request.prompt);
-    const run = await spawnLocalAgent(request, 'codex', codexArgs);
-    const diagnostics: TaskDiagnostic[] = [];
-    const reports: string[] = [];
-    for (const line of run.stdout.split(/\r?\n/)) {
-      try { const event = JSON.parse(line) as { type?: string; message?: string; error?: { message?: string }; item?: { type?: string; text?: string } };
-        if (event.type === 'error' || event.type === 'turn.failed') diagnostics.push({ code: 'codex_error', message: event.message ?? event.error?.message ?? line });
-        if (event.type === 'item.completed' && event.item?.type === 'agent_message') reports.push(event.item.text!);
-      } catch { /* Non-JSON startup messages remain in the raw log. */ }
-    }
-    diagnostics.push(...agentOutcomeDiagnostics(reports.at(-1) ?? ''));
-    return { exitCode: run.exitCode, report: reports.join('\n\n') || run.stdout || run.stderr, diagnostics };
+    const runtime = localRuntime(request.agent);
+    if (!runtime) return { exitCode: 1, report: 'Execution failed: ' + agentRuntimeUnavailable(request.agent).message,
+      diagnostics: [agentRuntimeUnavailable(request.agent)] };
+    return runtime(request);
   };
+}
+
+async function runCodexLocal(request: LocalAgentRunRequest): Promise<LocalAgentRunResult> {
+  const harness = await readFile(path.join(request.contextPath, 'harness.txt'), 'utf8');
+  const codexArgs = ['exec', '--dangerously-bypass-approvals-and-sandbox', '--json'];
+  if (request.model) codexArgs.push('--model', request.model);
+  if (request.effort) codexArgs.push('-c', `model_reasoning_effort=${request.effort}`);
+  codexArgs.push('-c', `developer_instructions=${JSON.stringify(harness)}`, request.prompt);
+  const run = await spawnLocalAgent(request, 'codex', codexArgs);
+  const diagnostics: TaskDiagnostic[] = [];
+  const reports: string[] = [];
+  for (const line of run.stdout.split(/\r?\n/)) {
+    try { const event = JSON.parse(line) as { type?: string; message?: string; error?: { message?: string }; item?: { type?: string; text?: string } };
+      if (event.type === 'error' || event.type === 'turn.failed') diagnostics.push({ code: 'codex_error', message: event.message ?? event.error?.message ?? line });
+      if (event.type === 'item.completed' && event.item?.type === 'agent_message') reports.push(event.item.text!);
+    } catch { /* Non-JSON startup messages remain in the raw log. */ }
+  }
+  diagnostics.push(...agentOutcomeDiagnostics(reports.at(-1) ?? ''));
+  return { exitCode: run.exitCode, report: reports.join('\n\n') || run.stdout || run.stderr, diagnostics };
 }

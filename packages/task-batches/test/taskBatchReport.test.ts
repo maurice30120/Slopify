@@ -43,6 +43,20 @@ test('host report distinguishes execution, integration, readiness and actual dep
   assert.deepEqual(snapshot, original, 'reporting never changes durable state');
 });
 
+test('status and report name the runtime of every task, without inventing a model', () => {
+  const vibe = task('vibe-work', 'pending'); vibe.agent = 'vibe';
+  const codex = task('codex-work', 'succeeded');
+  const snapshot = state([vibe, codex]);
+  const report = taskBatchReport(snapshot);
+  assert.deepEqual(report.tasks.map(({ id, agent }) => ({ id, agent })),
+    [{ id: 'vibe-work', agent: 'vibe' }, { id: 'codex-work', agent: 'codex' }]);
+  assert.equal(report.tasks[0].model, undefined, 'the runtime is named, not a model');
+  const text = formatTaskBatchReport(snapshot);
+  for (const part of ['vibe-work: pending (runtime vibe)', 'codex-work: succeeded (runtime codex)']) {
+    assert.ok(text.split('\n').includes(part), part);
+  }
+});
+
 test('manual conflict status gives the resolution workspace and the precise validation command', () => {
   const snapshot = state([task('conflict', 'conflicted')]); snapshot.status = 'conflicted';
   snapshot.conflict = { taskId: 'conflict', attemptId: 'attempt', taskBaseCommit: 'base', currentCommit: 'current', incomingCommit: 'incoming', files: ['src/a.ts'], output: 'conflict' };

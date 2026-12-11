@@ -3,7 +3,7 @@ import { appendFileSync } from 'node:fs';
 import { mkdir, writeFile, readFile, copyFile, readdir, rename } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import * as path from 'node:path';
-import { createNodeSubprocessExecutor, type SubprocessExecutor, type SubprocessRequest, type SubprocessResult, type TaskAgentAdapter, type TaskDiagnostic, type TaskExecutor, type TaskExecutionRequest, type TaskExecutionResource, type TaskExecutionResult } from '@slopify/execution';
+import { agentRuntimeUnavailable, createNodeSubprocessExecutor, type SubprocessExecutor, type SubprocessRequest, type SubprocessResult, type TaskAgentAdapter, type TaskDiagnostic, type TaskExecutor, type TaskExecutionRequest, type TaskExecutionResource, type TaskExecutionResult } from '@slopify/execution';
 import { GitOperations } from '@slopify/git';
 import type { TaskAgentContext } from '@slopify/execution';
 import { SbxPreflight } from './sbxPreflight.js';
@@ -75,7 +75,15 @@ export class DockerTaskExecutor implements TaskExecutor {
     let checkpoint:TaskExecutionResult['checkpoint'];
     try {
       const adapter=this.adapters.get(request.agent);
-      if(!adapter)throw new Error(`Agent ${request.agent} is unavailable.`);
+      // Un agent déclaré sans adaptateur échoue explicitement, avant toute commande sbx :
+      // le manifeste reste valide, c'est le runtime qui manque.
+      if(!adapter){
+        const unavailable=agentRuntimeUnavailable(request.agent);
+        diagnostics.push(unavailable);
+        appendFileSync(stderrPath,unavailable.message+'\n');
+        await writeFile(reportPath,'Execution failed: '+unavailable.message,{mode:0o600});
+        return {exitCode:1,stdoutPath,stderrPath,reportPath,diagnostics};
+      }
       const sandboxName='slopify-'+createHash('sha256').update(`${request.runId}/${request.taskId}/${request.attemptId}`).digest('hex').slice(0,24);
       await this.prepareRun(request);
       lease=await this.pool?.acquire(request);

@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, writeFile, readFile, readdir, rm, stat } from 'node:fs/
 import * as path from 'node:path';
 import { tmpdir } from 'node:os';
 import test from 'node:test';
-import { type BatchTask } from '@slopify/task-batches';
+import { type BatchTask, type TaskAgent } from '@slopify/task-batches';
 import { TaskBatchService } from './taskBatchTestService.js';
 import type { LocalAgentRunRequest } from '@slopify/execution-local';
 
@@ -12,7 +12,8 @@ function git(repo: string, ...args: string[]) { return execFileSync('git', ['-C'
 
 /** Fixture local : un vrai dépôt Git utilisateur, un agent local simulé écrivant dans le clone. */
 async function localFixture(t: { after(fn: () => Promise<void>): void }, tasks: BatchTask[],
-  agent: (id: string, clone: string, emit: (text: string) => void, signal?: AbortSignal) => Promise<number>) {
+  agent: (id: string, clone: string, emit: (text: string) => void, signal?: AbortSignal) => Promise<number>
+    = async () => { throw new Error('No local agent was expected to run.'); }) {
   const root = await mkdtemp(path.join(tmpdir(), 'slopify-local-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const repo = path.join(root, 'host');
@@ -44,7 +45,7 @@ async function localFixture(t: { after(fn: () => Promise<void>): void }, tasks: 
 }
 
 
-const task = (id: string, agent: 'pi' | 'codex', dependsOn: string[] = []): BatchTask => ({ id, agent, dependsOn, prompt: id, source: `${id}.md` });
+const task = (id: string, agent: TaskAgent, dependsOn: string[] = []): BatchTask => ({ id, agent, dependsOn, prompt: id, source: `${id}.md` });
 
 test('a local Codex batch runs without sbx or Docker, keeps the user workspace intact and cleans integrated clones', async t => {
   const f = await localFixture(t, [task('work', 'codex')], async (id, clone) => {
@@ -196,6 +197,20 @@ test('a local Pi task reuses native configuration without imposing Mistral or re
   assert.equal(git(f.repo, 'show', `${state.integrationBranch}:pi.txt`), 'pi local result');
   assert.equal(f.seen.length, 2); // implémentation + revue finale
   assert.ok(f.seen.every(req => req.agent === 'pi' || req.agent === 'codex'));
+});
+
+test('a local Vibe task fails with an explicit diagnostic instead of running another agent', async t => {
+  const f = await localFixture(t, [task('vibe-work', 'vibe')]);
+  const state = await f.service().run(f.batchFile, { mode: 'local' });
+  assert.equal(state.status, 'failed');
+  assert.equal(f.seen.length, 0, 'no local agent ran for a Vibe task');
+  const attempt = state.tasks[0].attempts[0];
+  assert.equal(attempt.status, 'failed');
+  assert.deepEqual(attempt.diagnostics?.map(diagnostic => diagnostic.code), ['agent_runtime_unavailable'],
+    'the missing Vibe runtime is a distinct diagnostic, not a manifest validation error');
+  assert.match(attempt.diagnostics![0].message, /vibe/i);
+  assert.equal(attempt.resource, undefined, 'no execution resource was recorded for a missing runtime');
+  assert.equal(git(f.repo, 'rev-parse', state.integrationBranch), f.head, 'the integration branch never moved');
 });
 
 test('a mixed local Pi/Codex batch respects dependencies and integrates both results', { timeout: 15000 }, async t => {

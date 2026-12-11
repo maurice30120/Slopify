@@ -1,5 +1,5 @@
 /** Agents V2 pris en charge par les lots de tâches. */
-export type TaskAgent = 'pi' | 'codex';
+export type TaskAgent = 'pi' | 'codex' | 'vibe';
 
 /** Niveau d'effort transmis à l'agent quand il le supporte. */
 export type TaskEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
