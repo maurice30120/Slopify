@@ -1,4 +1,5 @@
 import { appendFileSync } from 'node:fs';
+import { redactSecrets } from '@slopify/execution';
 import { mkdir, chmod } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import * as path from 'node:path';
@@ -6,12 +7,16 @@ import type { SubprocessExecutor, SubprocessRequest, SubprocessResult } from '@s
 import type { TaskExecutionRequest, TaskExecutionResource } from '@slopify/execution';
 
 import { assertWorkerPoolSize, assertSharedWorkerMounts } from '@slopify/execution';
+import { VIBE_IMAGE } from '@slopify/agent-vibe';
 import type { TaskWorkerPoolConfig, TaskWorkerState, TaskWorkerStatus } from '@slopify/execution';
 export { assertWorkerPoolSize, assertSharedWorkerMounts } from '@slopify/execution';
 export type { TaskWorkerPoolConfig, TaskWorkerState, TaskWorkerStatus } from '@slopify/execution';
 
 interface Worker extends TaskWorkerState { created: boolean; assetsVolume: string; image: string; sharedMounts: string[]; outOfServiceByFailure?: boolean; replaced?: boolean; }
 export interface WorkerLease { worker: Worker; container: string; contextVolume: string; seed: string; stage: string; request: TaskExecutionRequest; skillsStore?:string; }
+/** Image par défaut d'un worker, par agent ; `workers.image` la remplace. */
+const DEFAULT_WORKER_IMAGES: Record<TaskExecutionRequest['agent'],string>={
+  pi:'docker.io/sbx/pi-image:latest',vibe:VIBE_IMAGE,codex:'docker/sandbox-templates:codex-docker'};
 const quote=(value:string)=>"'"+value.replaceAll("'", "'\\''")+"'";
 /** Refuses an exposed Docker TCP daemon (ports 2375 and 2376) from inside the worker sandbox.
  * Probes ss first, then /proc/net/tcp and /proc/net/tcp6; fails closed when no listener source is readable. */
@@ -60,7 +65,7 @@ export class TaskWorkerPool {
         // A replacement worker is only trusted after verification: it starts as verifying and is never available before its probes pass (#107).
         const unreplaced=this.workers.filter(w=>w.outOfServiceByFailure&&!w.replaced);
         if(unreplaced.length>0){unreplaced[0].replaced=true;this.replacementCount++;}
-        worker={workerId:this.generation+'/'+workerId,sandboxName:'slopify-worker-'+digest,agent:request.agent,status:'verifying',sharedMounts:[],replacements:this.replacementCount,created:false,assetsVolume:'slopify-assets-'+digest,image:this.config.image??(request.agent==='pi'?'docker.io/sbx/pi-image:latest':'docker/sandbox-templates:codex-docker')};this.workers.push(worker);
+        worker={workerId:this.generation+'/'+workerId,sandboxName:'slopify-worker-'+digest,agent:request.agent,status:'verifying',sharedMounts:[],replacements:this.replacementCount,created:false,assetsVolume:'slopify-assets-'+digest,image:this.config.image??DEFAULT_WORKER_IMAGES[request.agent]};this.workers.push(worker);
       }
       // A mixed-agent frontier can replace an idle worker of the other agent.
       if(!worker){const idle=live.find(w=>w.status==='available');if(idle){idle.status='retired';await this.control(idle,request,['rm','--force',idle.sandboxName]);continue;}}
@@ -73,8 +78,12 @@ export class TaskWorkerPool {
   }
   /** Runs the raw request while appending its start, end and error records to worker-commands.jsonl. */
   private async appendEvidence(request:SubprocessRequest,resultDirectory:string):Promise<SubprocessResult>{
-    const evidence=path.join(resultDirectory,'worker-commands.jsonl');appendFileSync(evidence,JSON.stringify({type:'start',time:new Date().toISOString(),command:request.command,args:request.args})+'\n');
-    try{const result=await this.execute(request);appendFileSync(evidence,JSON.stringify({type:'end',time:new Date().toISOString(),exitCode:result.exitCode,stderr:result.stderr})+'\n');return result;}catch(error){appendFileSync(evidence,JSON.stringify({type:'error',time:new Date().toISOString(),error:String(error)})+'\n');throw error;}
+    const evidence=path.join(resultDirectory,'worker-commands.jsonl');
+    // Une trace de commande est une preuve : elle est rédigée avant écriture, comme le journal
+    // principal, parce qu'une sortie d'erreur peut citer une ressource du worker.
+    const appendRecord=(value:Record<string,unknown>)=>appendFileSync(evidence,JSON.stringify(redactSecrets(value))+'\n');
+    appendRecord({type:'start',time:new Date().toISOString(),command:request.command,args:request.args});
+    try{const result=await this.execute(request);appendRecord({type:'end',time:new Date().toISOString(),exitCode:result.exitCode,stderr:result.stderr});return result;}catch(error){appendRecord({type:'error',time:new Date().toISOString(),error:String(error)});throw error;}
   }
   private async control(worker:Worker,request:TaskExecutionRequest,args:string[]):Promise<SubprocessResult>{
     const result=await this.appendEvidence({command:'sbx',args,cwd:request.workspacePath,stdin:'ignore',signal:request.signal},request.resultDirectory);
@@ -125,7 +134,7 @@ export class TaskWorkerPool {
       await this.execInWorker(lease,['docker','pull',worker.image]);
       await this.execInWorker(lease,['docker','volume','create',worker.assetsVolume]);
       await this.execInWorker(lease,['docker','create','--name',lease.seed,'--mount','type=volume,source='+worker.assetsVolume+',target=/assets','--entrypoint','sleep',worker.image,'infinity']);
-      await this.execInWorker(lease,['sh','-ec','mkdir -p '+quote(lease.stage+'/assets/skills')+' '+quote(lease.stage+'/assets/codex')+'; cp -aL '+(request.agent==='pi'&&lease.skillsStore?quote(lease.skillsStore+'/.'):'"$HOME/.agents/skills/."')+' '+quote(lease.stage+'/assets/skills/')+'; cp /etc/ssl/certs/ca-certificates.crt '+quote(lease.stage+'/assets/ca.crt')+'; for f in config.toml auth.json; do if test -f "$HOME/.codex/$f"; then cp "$HOME/.codex/$f" '+quote(lease.stage+'/assets/codex/')+'; fi; done']);
+      await this.execInWorker(lease,['sh','-ec','mkdir -p '+quote(lease.stage+'/assets/skills')+' '+quote(lease.stage+'/assets/codex')+'; cp -aL '+((request.agent==='pi'||request.agent==='vibe')&&lease.skillsStore?quote(lease.skillsStore+'/.'):'"$HOME/.agents/skills/."')+' '+quote(lease.stage+'/assets/skills/')+'; cp /etc/ssl/certs/ca-certificates.crt '+quote(lease.stage+'/assets/ca.crt')+'; for f in config.toml auth.json; do if test -f "$HOME/.codex/$f"; then cp "$HOME/.codex/$f" '+quote(lease.stage+'/assets/codex/')+'; fi; done']);
       for(const [index,mount] of worker.sharedMounts.entries()){
         await this.execInWorker(lease,['sh','-ec','mkdir -p '+quote(lease.stage+'/assets/shared'+index)+'; cp -aL '+quote(mount.slice(0,-3))+'/. '+quote(lease.stage+'/assets/shared'+index+'/')]);
       }

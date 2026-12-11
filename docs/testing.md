@@ -52,7 +52,7 @@ npm run smoke:docker
 
 Les deux smoke tests utilisent `--mode` explicite, vérifient le résultat Git, les checkpoints et l'absence de changement dans le workspace hôte. Le répertoire de preuves est affiché au lancement et conservé même en cas d'échec. Ils sont lancés **manuellement** sur le Mac, en dernier ressort pour valider les intégrations réelles, jamais automatiquement dans la CI.
 
-## Validations de la revue finale
+## Commandes de validation du lot
 
 Un lot peut définir ses commandes de validation avec le champ facultatif
 `validationCommands` de `batch.json` :
@@ -73,21 +73,20 @@ Un lot peut définir ses commandes de validation avec le champ facultatif
 }
 ```
 
-Chaque commande est une chaîne non vide sur une seule ligne, à exécuter par
-l'agent de revue depuis la racine du dépôt. La liste explicite est non vide ; les
-retours à la ligne et les octets NUL sont refusés. Un échec de commande ou un
-prérequis manquant impose un verdict d'échec, même si les fichiers produits
-semblent corrects. Ces instructions ne constituent pas un nouveau runner de
-commandes côté Controller : les sorties réelles de l'agent restent les preuves
-à examiner.
+Chaque commande est une chaîne non vide sur une seule ligne ; la liste explicite
+est non vide, et les retours à la ligne comme les octets NUL sont refusés. Les
+commandes sont figées à la création du run : modifier le batch source ne change
+pas celles d'une reprise.
 
-La liste et le prompt de revue sont figés à la création du run ; modifier le
-batch source ne change pas les validations d'une reprise. Sans liste explicite,
-la revue utilise les commandes documentées dans les instructions, guides et
-manifests versionnés au commit de base du run, puis vérifie les critères de la
-spec. Un dépôt sans infrastructure de build/test est décrit factuellement avec
-les vérifications réellement effectuées ; aucune commande npm n'est présumée.
-Les anciens états conservent leur prompt de revue déjà persisté.
+Aucune tâche du lot ne les exécute (ADR 0019). `slopify tasks status` et le
+rapport les **échoent** telles quelles, à la racine du dépôt, pour que l'Agent
+Hôte les lance lui-même lors de la clôture. Un run `succeeded` ne prouve donc rien
+sur leur résultat : les tests qui les couvrent vérifient l'écho dans l'état
+durable, le statut et le rapport, jamais l'exécution par un worker.
+
+Pour tester cet écho sans Docker ni provider, brancher le service de lots sur un
+dépôt Git temporaire : `run(..., { execute: false })` écrit l'état durable, et
+`taskBatchReport` / `formatTaskBatchReport` rendent les commandes déclarées.
 
 ## Validation des processus et reprises sur macOS/Linux
 

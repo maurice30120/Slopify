@@ -13,5 +13,5 @@ test('rejects unknown options, positionals, and missing values while leaving man
   assert.throws(() => parseInitArgs(['--wat']), /Unknown init option/);
   assert.throws(() => parseInitArgs(['extra']), /does not accept positional/);
   assert.throws(() => parseInitArgs(['--cwd']), /--cwd requires/);
-  assert.throws(() => parseInitArgs(['--host']), /--host requires/);
+  assert.throws(() => parseInitArgs(['--host']), /--host requires one of: pi, codex, vibe, all/);
 });

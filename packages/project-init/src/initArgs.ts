@@ -27,7 +27,7 @@ export function parseInitArgs(argv: string[], baseCwd = process.cwd()): InitOpti
     }
     else if (value === '--host') {
       const next = argv[++index];
-      if (!next || next.startsWith('-')) throw new Error('--host requires one of: pi, codex, all.');
+      if (!next || next.startsWith('-')) throw new Error('--host requires one of: pi, codex, vibe, all.');
       host = next;
     }
     else if (value === '--yes') yes = true;

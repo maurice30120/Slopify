@@ -13,7 +13,16 @@ Pi est l'agent unique qui interagit avec l'utilisateur pour :
 5. **Proposer** les interventions nécessaires (reprise, résolution de conflits, correction)
 
 Slopify exécute les tâches soit dans des Docker Sandboxes isolées (`sandbox`, mode par défaut),
-soit directement avec les agents Pi/Codex configurés sur la machine (`local`, sans Docker).
+soit directement avec les agents Pi/Codex/Vibe configurés sur la machine (`local`, sans Docker).
+Trois runtimes d'exécution existent : `pi`, `codex` et `vibe`. Le runtime se choisit tâche par
+tâche (`agent`) et le rapport nomme, pour chaque tâche, le runtime et le modèle qui ont servi :
+un lot mixte reste donc lisible.
+
+**Périmètre de facturation.** Vibe est le runtime forfaitaire : une tâche `vibe` puise dans
+l'allocation du forfait Mistral. Une tâche `pi` ou `codex` reste facturée sur l'allocation API,
+en sandbox comme en local. Choisir le runtime est donc aussi un choix de facturation, et il
+s'écrit dans le lot : Pi ne bascule jamais une tâche d'un runtime à l'autre pour économiser.
+
 Le mode est commun à tout le lot et figé pour les reprises. Pi ne pilote pas les lancements
 tâche par tâche, mais reçoit les résultats et les transmet à l'utilisateur.
 
@@ -120,15 +129,9 @@ Pi construit un **fichier JSON unique** (`batch.json`) contenant :
       "dependsOn": ["task-add", "task-multiply"],
       "agent": "pi",
       "source": ".scratch/slopify-v2/issues/03-implementer-total.md"
-    },
-    {
-      "id": "task-verify",
-      "prompt": "/skill:code-review Effectue typechecking, suite complète et revue Standards/Spec depuis le commit de base du run.\n\nContexte: résultat intégré de toutes les tâches d'implémentation.",
-      "dependsOn": ["task-add", "task-multiply", "task-total"],
-      "agent": "pi",
-      "source": "batch.json"
     }
-  ]
+  ],
+  "validationCommands": ["npm run build", "npm test"]
 }
 ```
 
@@ -142,10 +145,11 @@ Pi construit un **fichier JSON unique** (`batch.json`) contenant :
    - **Ne pas recopier** les instructions des skills officiels (ils sont montés en lecture seule)
    - Inclure **toujours** : la description, les critères, les interfaces de test approuvées
 4. **`tasks[i].dependsOn`** : Liste des identifiants de tâches **du même lot**
-5. **`defaults` et choix de l'Agent Host** : `init` prépare les valeurs de base `agent: "codex"`, `model: "gpt-6-luna"`, `effort: "medium"`. L'Agent Host doit choisir le runner, le modèle et l'effort adaptés à chaque tâche, puis écrire les champs tâche par tâche pour surcharger ces valeurs si nécessaire.
-6. **`tasks[i].agent`** : `"pi"` ou `"codex"`. Le champ sélectionne le runner et peut hériter de `defaults.agent`. Les tâches Codex transmettent `model` avec `--model` et `effort` avec `-c model_reasoning_effort=...`; les champs de tâche remplacent les valeurs par défaut. Les tâches Pi utilisent le modèle configuré `zai-glm-5-3` et rejettent les surcharges `model` ou `effort` au niveau de la tâche.
+5. **`defaults` et choix de l'Agent Host** : `init` prépare les valeurs de base `agent: "codex"`, `model: "gpt-6-luna"`, `effort: "medium"`. L'Agent Host doit choisir le runner, le modèle et l'effort adaptés à chaque tâche, puis écrire les champs tâche par tâche pour surcharger ces valeurs si nécessaire. Un `defaults.model` ne s'applique qu'au runner pour lequel il a été écrit : une tâche `vibe` n'hérite pas du modèle Codex par défaut, et n'hérite d'un `defaults.model` que si `defaults.agent` vaut `vibe`.
+6. **`tasks[i].agent`** : `"pi"`, `"codex"` ou `"vibe"`. Le champ sélectionne le runner et peut hériter de `defaults.agent`. Les tâches Codex transmettent `model` avec `--model` et `effort` avec `-c model_reasoning_effort=...`; les champs de tâche remplacent les valeurs par défaut. Les tâches Pi utilisent le modèle configuré `zai-glm-5-3` et rejettent les surcharges `model` ou `effort` au niveau de la tâche. Le `model` d'une tâche Vibe est un **alias Vibe** (`config.models` de la configuration Vibe, par exemple `mistral-large-4-0`), transmis en `--model` à chaque session neuve ; l'`effort` y devient le niveau de raisonnement de la session. Un alias inconnu n'a **aucun repli silencieux** : Vibe sort en erreur avant tout appel modèle et le diagnostic `vibe_unknown_model` nomme l'alias refusé ainsi que la liste des alias acceptés, reprise de Vibe telle quelle. Une tâche Vibe sans `model` garde le modèle actif de la configuration Vibe, et c'est le seul défaut assumé.
 7. **`tasks[i].source`** : Référence d'origine **non vide** (fichier local ou URL d'issue)
 8. **`inputFiles`** (facultatif) : chemins des manifests et fichiers locaux lus par les tâches. Les déclarer ici permet à Slopify de vérifier qu'ils sont suivis dans le commit de base du run et donc présents dans les sandboxes.
+9. **`validationCommands`** (facultatif) : commandes de validation du projet, une par ligne. Slopify les fige dans l'état du run et les échoé dans `tasks status` et dans le rapport ; **aucun worker ne les exécute**, c'est Pi qui les lance à la clôture, sur la branche d'intégration (voir 6.4).
 
 ### 1.3 Validation par Pi avant soumission
 
@@ -156,7 +160,7 @@ Avant de soumettre le lot à Slopify, Pi **doit** vérifier :
    - Si un prérequis externe est inachevé → **bloquer le lancement** et signaler à l'utilisateur
    - Exemple : Si `task-total` dépend de `org/repo#44` (non dans le lot) → refus
 3. **Cohérence des dépendances** : Le graphe est acyclique et toutes les dépendances référencent des tâches du lot
-4. **Attribution des agents** : Chaque tâche résout un agent valide (`pi` ou `codex`) depuis son champ ou `defaults.agent`; pour Codex, choisir explicitement un modèle et un effort adaptés si les valeurs de base ne conviennent pas
+4. **Attribution des agents** : Chaque tâche résout un agent valide (`pi`, `codex` ou `vibe`) depuis son champ ou `defaults.agent`; pour Codex et Vibe, choisir explicitement un modèle (un alias Vibe déclaré pour Vibe) et un effort adaptés si les valeurs de base ne conviennent pas
 5. **Interfaces de test** : Les interfaces approuvées sont incluses dans chaque prompt
 6. **Sources du lot** : Lire les manifests réellement utilisés, vérifier la provenance et la licence, et confirmer que chaque partition demandée dispose des sources attendues. Déclarer tous les fichiers locaux dans `inputFiles`; Slopify refuse le lancement si un fichier déclaré n'existe pas dans le commit de base. Si le manifeste ou une autorisation de collecte manque, bloquer le lancement et demander les sources ou l'accord explicite avant toute collecte.
 
@@ -167,27 +171,23 @@ Pi : "Le ticket task-total dépend de org/repo#44 qui n'est pas dans le lot appr
       Souhaitez-vous inclure cette dépendance ou reporter task-total ?"
 ```
 
-### 1.4 Tâche finale de vérification
+### 1.4 Pas de tâche de revue finale
 
-Le prompt exige les sorties réelles des validations et les résultats des deux reviewers. Il doit demander de signaler toute preuve de TDD ou de délégation manquante comme non vérifiée, sans la déduire des commits.
+Slopify **n'ajoute aucune tâche** au lot : le run contient exactement les tâches
+déclarées. La tâche de revue combinée qui dépendait de toutes les autres a été
+retirée par l'[ADR 0019](../adr/0019-no-final-review-task-in-the-batch.md) : elle
+payait deux fois la même revue, et rien ne garantissait qu'un worker juge mieux
+le résultat intégré que l'Agent Hôte.
 
-Pi **ajoute toujours** une tâche finale dépendant de **toutes** les tâches d'implémentation :
+La clôture est donc **le geste de l'Agent Hôte** — Pi ici —, exécuté sur la branche
+d'intégration après le run : validation, revue de code, corrections, fermeture des
+tickets, dans cet ordre (voir 6.4). Slopify ne le mécanise pas, et la revue de clôture
+ne consomme aucune exécution de worker : elle reste hors allocation API. Les `validationCommands` déclarées par le lot sont échoées par
+`tasks status` et par le rapport pour que Pi sache exactement quoi lancer.
 
-```json
-{
-  "id": "task-final-verify",
-  "prompt": "/skill:code-review Effectue les vérifications suivantes sur le résultat intégré :\n\n1. Typechecking complet (npm run typecheck ou équivalent)\n2. Suite de tests complète (npm test)\n3. Revue Standards/Spec depuis le commit de base du run (${runBaseCommit})\n\nContexte : résultat combiné de toutes les tâches d'implémentation.\nSpécification : voir context/spec.md",
-  "dependsOn": ["task-add", "task-multiply", "task-total"],
-  "agent": "pi",
-  "source": "batch.json"
-}
-```
-
-Cette tâche :
-- Est une tâche **ordinaire** (pas de traitement spécial par Slopify)
-- **Bloque la réussite du run** si elle échoue
-- Utilise le skill `code-review` avec la baseline officielle
-- Reçoit le commit de base du run pour la comparaison
+Si une vérification finale reste nécessaire, Pi peut la déclarer **comme une tâche
+ordinaire** du lot, dépendante de toutes les autres, en assumant son coût : Slopify
+ne la génère jamais à sa place.
 
 ---
 
@@ -225,8 +225,11 @@ Slopify rejette le lot **avant toute exécution** si :
 | `duplicate_id` | ID dupliqué | "Duplicate task ID \"X\"." |
 | `invalid_prompt` | Prompt vide | "Expected the complete nonempty task prompt." |
 | `invalid_dependencies` | `dependsOn` invalide | "Expected a list of nonempty task IDs." |
-| `invalid_agent` | Agent inconnu | "Agent must be pi or codex." |
+| `invalid_agent` / `invalid_default_agent` | Agent inconnu, sur la tâche ou dans `defaults.agent` | "Agent must be pi, codex or vibe." |
+| `invalid_model` / `invalid_default_model` | `model` vide, sur la tâche ou dans `defaults.model` | "Expected a nonempty model name or Vibe model alias." |
+| `unsupported_pi_settings` | `model` ou `effort` sur une tâche Pi | Diagnostic sur la tâche |
 | `invalid_source` | Source vide | "Expected a nonempty file or issue reference." |
+| `invalid_validation_commands` / `invalid_validation_command` | `validationCommands` vide, non tableau, ou commande vide, multiligne ou contenant un octet NUL | Diagnostic sur `validationCommands` |
 | `invalid_input_files` / `invalid_input_file` / `duplicate_input_file` | Liste mal formée, chemin absolu/hors dépôt ou dupliqué, ou source qui n'est pas un fichier régulier (symlink, dossier, sous-module) | Diagnostic sur `inputFiles` |
 | `missing_input_file` | Fichier déclaré absent du commit de base | "Input file ... is not present in run base ...; commit it before launching the batch." |
 | `self_dependency` | Auto-dépendance | "Task \"X\" depends on itself." |
@@ -331,6 +334,8 @@ Le `runId` est annoncé dès le lancement sur stderr, sans attendre la fin. Avec
 
 Le statut JSON conserve le snapshot et ajoute `progress` (phase, compteurs, tâches actives, checkpoints à intégrer, tâches prêtes et dépendances attendues), `issues` (causes des problèmes, avec tâche et tentative), `nextActions` (commandes en tableaux d’arguments et préconditions) et `activitySignals` (les dix derniers Signaux d’activité du run, absents quand aucun n’a été émis). Le texte expose les mêmes informations avec les rapports, logs, commits et sandboxes inspectables. Les diagnostics historiques sont marqués `historical: true` : ils ne constituent pas un nouveau problème de la reprise.
 
+Chaque tâche y est nommée avec son **runtime et le modèle qui a servi** : `vibe-work: succeeded (runtime vibe, model mistral-large-4-0, effort high)`. Quand le modèle observé dans les preuves diffère de celui que la tâche déclare, il est nommé en premier et le déclaré le suit (`model mistral-large-4-0 (declared mistral-medium-3.5)`). Le niveau de raisonnement effectivement appliqué apparaît sur sa propre ligne (`Agent selection: reasoning max (observed in the export)`), avec sa provenance : lu dans l'export, ou la valeur demandée à l'invocation. Le JSON porte la même information dans `selection` de chaque tâche (`runtime`, `model`, `declaredModel`, `effort`, `reasoningEffort`, `source`), à côté de la tâche déclarée qui n'est jamais réécrite.
+
 Pour suivre un run long sans relire son état complet à répétition, `slopify tasks watch <run-id>` émet une ligne par changement d'état ou nouveau Signal d’activité, puis se termine quand le run atteint un état final. `--interval <ms>` règle la fréquence de lecture (100 à 60 000 ms, 5 000 ms par défaut). `Ctrl-C` arrête uniquement le suivi; le run continue.
 
 `running` indique l’état enregistré, sans prouver que le processus travaille encore. Utiliser la date de dernière sauvegarde et l’inspection du sandbox pour diagnostiquer un arrêt ; vérifier que l’ancien processus Slopify et l’agent précédent ont terminé avant de relancer. Une tâche `completed` attend l’intégration et ne doit pas être relancée.
@@ -345,6 +350,13 @@ Les diagnostics décrivent le contexte et les problèmes observés. Consulter au
 | `integration_failed` | Échec lors de l'intégration Git |
 | `pi_provider_error` | Erreur de fournisseur Pi (ex: permissions Mistral manquantes) |
 | `codex_provider_error` | Erreur de fournisseur Codex |
+| `vibe_capability` | Binaire, ressources de workflow ou configuration Vibe inutilisables : rien n'a été exécuté |
+| `vibe_unknown_model` | Alias de modèle refusé par Vibe ; le message nomme l'alias et la liste acceptée |
+| `vibe_invocation_failed` | Invocation Vibe sortie en erreur sans issue exportée |
+| `vibe_turn_limit` / `vibe_token_limit` / `vibe_price_limit` / `vibe_deadline` | Run Vibe arrêté sur un plafond déclaré ; le travail reste inachevé |
+| `vibe_cancelled` | Run Vibe interrompu (annulation) ; l'issue réelle est exportée |
+| `vibe_session_mismatch` / `vibe_review_not_fresh` | Identité de session contredite, ou revue non isolée de l'implémenteur |
+| `vibe_review_rejected` / `vibe_review_incomplete` | Travail rejeté trois fois, ou approbation sans les deux axes observés |
 
 ---
 
@@ -449,7 +461,9 @@ Si la vérification finale échoue :
 2. Pi **attend l'accord explicite** pour un nouveau lot
 3. Le nouveau lot :
    - Est basé sur la **branche d'intégration obtenue**
-   - Contient une **nouvelle tâche finale de vérification**
+   - Déclare ses propres `validationCommands`, échoées par `tasks status`
+   - Ne contient **aucune tâche de revue finale générée** : la revue de la correction
+     reste le geste de Pi à la clôture (voir 6.4)
    - Le lot initial **reste figé et auditable**
 
 **Exemple :**
@@ -469,7 +483,7 @@ Pi : "La vérification finale a échoué : test de total(0,3,1) attend 1, obtenu
 Quand le run est terminé (`succeeded` ou `failed`), Pi présente :
 
 1. **Branche** : Nom de la branche d'intégration (`feature/slopify-<runId>`)
-2. **Tâches** : Liste des tâches avec leur état final
+2. **Tâches** : Liste des tâches avec leur état final, leur runtime et leur modèle, pour qu'un lot mixte Pi/Codex/Vibe reste lisible
 3. **Commits** : Tous les commits créés pendant le run
 4. **Rapports** : Chemins vers les rapports de chaque tâche
 5. **Ressources retenues** : Sandboxes conservés (échecs, conflits, interruptions)
@@ -490,13 +504,11 @@ Quand le run est terminé (`succeeded` ou `failed`), Pi présente :
 **Commit final:** a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8s9t0
 
 ### Tâches
-| ID | Agent | État | Attempts | Commit |
-|----|-------|------|----------|--------|
-| task-add | pi | succeeded | 1 | b2c3d4e5 |
-| task-multiply | codex | succeeded | 1 | f6g7h8i9 |
-| task-total | pi | succeeded | 1 | j0k1l2m3 |
-| task-verify | pi | succeeded | 1 | a1b2c3d4 |
-
+| ID | Runtime | Modèle | État | Attempts | Commit |
+|----|---------|--------|------|----------|--------|
+| task-add | pi | `zai-glm-5-3` (configuré) | succeeded | 1 | b2c3d4e5 |
+| task-multiply | codex | `gpt-6-luna` | succeeded | 1 | f6g7h8i9 |
+| task-total | vibe | `mistral-large-4-0` | succeeded | 1 | j0k1l2m3 |
 ### Ressources
 - **Retenues:** Aucune (toutes réussies)
 - **Supprimées:** slopify-abc123, slopify-def456, slopify-ghi789, slopify-jkl012
@@ -529,19 +541,43 @@ git diff dbb62124b..feature/slopify-550e8400...
 - Les fichiers non commités (dirty) **ne sont jamais inclus**
 - Les modifications locales **restent intactes**
 
-### 6.4 Clôture des tickets
+### 6.4 Clôture du lot par l'Agent Hôte
 
-Pi **ne clôture jamais automatiquement** les tickets. La clôture est **explicite** :
+Le run ne contient **aucune tâche de revue finale** : Slopify s'arrête quand les
+tâches déclarées sont intégrées, et la clôture est le geste de l'Agent Hôte
+([ADR 0019](../adr/0019-no-final-review-task-in-the-batch.md)), que Pi exécute ici.
+Elle n'est jamais une tâche du lot et ne consomme aucune exécution de worker : elle
+reste hors allocation API, y compris sur un lot Vibe facturé au forfait. Elle suit
+toujours le même ordre, sur la branche d'intégration :
 
-```
-Pi : "Le run a réussi. Toutes les tâches sont intégrées dans 
-      feature/slopify-550e8400-e29b-41d4-a716-446655440000. 
-      Souhaitez-vous que je clôture les tickets T01-T04 dans le tracker ?"
+1. **Valider.** Lancer les `validationCommands` déclarées par le lot, à la racine
+   du dépôt, sur un checkout de la branche d'intégration. `tasks status` et le
+   rapport les échoent telles quelles : aucun worker ne les a exécutées, donc un
+   run `succeeded` ne prouve rien sur leur résultat. Sans commande déclarée, Pi
+   utilise les vérifications documentées par le dépôt.
+2. **Relire.** Passer le skill `code-review` sur le diff complet du run
+   (`runBaseCommit...integrationCommit`), les deux axes Standards et Spec. C'est
+   la revue indépendante du lot ; elle remplace celle que la tâche synthétique
+   exécutait autrefois.
+3. **Corriger.** Présenter les constats à l'utilisateur, puis corriger sur la
+   branche d'intégration — ou relancer un lot de correction basé sur elle (5.2)
+   si la correction dépasse le périmètre d'une reprise. Chaque correction repasse
+   les validations et la revue des points touchés.
+4. **Fermer.** Pi **ne clôture jamais automatiquement** les tickets : la clôture
+   est **explicite**, et vient après la validation et la revue.
+   
+   ```
+   Pi : "Le run a réussi : validations OK, revue Standards/Spec approuvée.
+         Branche intégrée : feature/slopify-550e8400-e29b-41d4-a716-446655440000.
+         Souhaitez-vous que je clôture les tickets T01-T04 dans le tracker ?"
+   
+   Utilisateur : "Oui, clôture les tickets."
+   
+   Pi : [Clôture les tickets selon les règles du tracker]
+   ```
 
-Utilisateur : "Oui, clôture les tickets."
-
-Pi : [Clôture les tickets selon les règles du tracker]
-```
+Un run `failed` ou `interrupted` ne se clôture pas : il se reprend (section 5),
+et la clôture repart de l'étape 1 une fois l'intégration complète.
 
 ---
 
@@ -593,15 +629,9 @@ Pi : "Vérification de la complétude... OK (3/3 user stories couvertes)"
       "dependsOn": ["task-add", "task-multiply"],
       "agent": "pi",
       "source": ".scratch/slopify-v2/issues/03-total.md"
-    },
-    {
-      "id": "task-verify",
-      "prompt": "/skill:code-review...",
-      "dependsOn": ["task-add", "task-multiply", "task-total"],
-      "agent": "pi",
-      "source": "batch.json"
     }
-  ]
+  ],
+  "validationCommands": ["npm run build", "npm test"]
 }
 ```
 
@@ -621,20 +651,19 @@ slopify tasks status 550e8400...  # status: running, 1 task completed, 1 task pe
 # Les deux prérequis intégrés : task-total démarre
 slopify tasks status 550e8400...  # status: running, 1 task running
 
-# task-total intégré : task-verify démarre
-slopify tasks status 550e8400...  # status: running, 1 task running
-
-# Fin : toutes les tâches réussissent
-slopify tasks status 550e8400...  # status: succeeded
+# Fin : les trois tâches déclarées réussissent, aucun worker ne rejoue de revue
+slopify tasks status 550e8400...  # status: succeeded, validationCommands échoées
 ```
 
-**Étape 6 : Pi présente le bilan**
+**Étape 6 : Pi présente le bilan et propose la clôture**
 ```
 Pi : "Run 550e8400 terminé avec succès. 
       Branche : feature/slopify-550e8400-e29b-41d4-a716-446655440000
-      Tâches : 4/4 réussies
-      Vérification finale : OK
-      Souhaitez-vous récupérer la branche ?"
+      Tâches : 3/3 réussies
+      Validation en cours : npm run build, npm test sur la branche d'intégration"
+Pi : [Lance les validationCommands, puis la revue code-review sur le diff complet]
+Pi : "Validations OK, revue approuvée. Souhaitez-vous récupérer la branche et 
+      que je clôture les tickets ?"
 ```
 
 ### 7.2 Exemple : Lot avec issue normalisée
@@ -765,31 +794,117 @@ Aucune configuration spéciale. Pi fonctionne dans la session de l'utilisateur.
 - **Domaine autorisé** : `api.mistral.ai:443`
 - **Skills** : Montage explicite du magasin en lecture seule (`--skill <racine>`)
 - **Extensions** : `subagent` pour la délégation des revues
+- **Facturation** : allocation API
 
-**Exemple de kit Pi :**
+L'adaptateur écrit ce kit lui-même dans `<tentative>/pi-kit/spec.yaml`, le fait valider par
+`sbx kit validate` avant de créer la sandbox, puis copie le magasin de skills en lecture seule.
+Le bloc ci-dessous est **le fichier réellement produit** : il ne se rédige pas à la main, et
+toute évolution du kit se lit dans le fichier de la tentative plutôt que dans ce guide.
+
+**Kit Pi produit (`pi-kit/spec.yaml`) :**
 ```json
 {
-  "image": "ghcr.io/earendil-works/pi:latest",
-  "provider": {
-    "type": "mistral",
-    "apiKey": "${MISTRAL_API_KEY}"
+  "schemaVersion": "2",
+  "kind": "sandbox",
+  "name": "slopify-pi-mistral",
+  "displayName": "Slopify Pi with Mistral",
+  "description": "Pi task execution with proxy-managed Mistral credentials",
+  "sandbox": {
+    "image": "docker.io/sbx/pi-image:latest",
+    "entrypoint": ["pi"]
+  },
+  "agentInstructions": {
+    "filename": "AGENTS.md"
   },
   "permissions": {
     "network": {
       "allow": ["api.mistral.ai:443"]
     }
   },
-  "skills": {
-    "mount": "/Users/dhuyet/.agents/skills",
-    "readonly": true
+  "credentials": [
+    {
+      "service": "mistral",
+      "apiKey": {
+        "name": "MISTRAL_API_KEY",
+        "proxyManaged": true,
+        "inject": [
+          {
+            "domain": "api.mistral.ai",
+            "header": "Authorization",
+            "format": "Bearer %s"
+          }
+        ]
+      }
+    }
+  ],
+  "environment": {
+    "variables": {
+      "PI_OFFLINE": "1",
+      "PI_TELEMETRY": "0"
+    }
   }
 }
 ```
 
-### 9.3 Pour Codex
+### 9.3 Pour Vibe (implémenteur)
+
+- **Image** : Vibe avec kit Mistral (`docker.io/sbx/vibe-image:latest` ; `workers.image` de `.slopify/runtime.yaml` peut la remplacer)
+- **Fournisseur** : clé Mistral injectée par le proxy ; l'allocation du forfait est portée par cette clé
+- **Domaine autorisé** : `api.mistral.ai:443`
+- **Skills** : magasin officiel monté en lecture seule ; la sonde de capacité vérifie que `implement`, `tdd` et `code-review` sont lisibles
+- **Configuration** : un `config.toml` de session, écrit pour la tentative, déclare le plafond de sous-agents de la revue
+- **Facturation** : allocation du forfait Mistral
+- **Mode local** : le Vibe de la machine exécute les mêmes phases, avec la configuration native de l'utilisateur ; l'adaptateur n'écrit qu'un `.vibe/config.toml` de projet, exclu du commit
+
+**Kit Vibe produit (`vibe-kit/spec.yaml`) :** même schéma que le kit Pi, avec le nom, l'image et
+le point d'entrée Vibe :
+
+```json
+{
+  "schemaVersion": "2",
+  "kind": "sandbox",
+  "name": "slopify-vibe-mistral",
+  "displayName": "Slopify Vibe with Mistral",
+  "description": "Vibe task execution with proxy-managed Mistral credentials",
+  "sandbox": {
+    "image": "docker.io/sbx/vibe-image:latest",
+    "entrypoint": ["vibe"]
+  },
+  "agentInstructions": {
+    "filename": "AGENTS.md"
+  },
+  "permissions": {
+    "network": {
+      "allow": ["api.mistral.ai:443"]
+    }
+  },
+  "credentials": [
+    {
+      "service": "mistral",
+      "apiKey": {
+        "name": "MISTRAL_API_KEY",
+        "proxyManaged": true,
+        "inject": [
+          {
+            "domain": "api.mistral.ai",
+            "header": "Authorization",
+            "format": "Bearer %s"
+          }
+        ]
+      }
+    }
+  ]
+}
+```
+
+Aucun secret ne figure dans un kit : la clé est nommée et injectée par le proxy des credentials,
+jamais recopiée dans le fichier ni sur une ligne de commande.
+
+### 9.4 Pour Codex
 
 - **Skills** : Découverte gérée par `sbx` (`~/.agents/skills`)
 - **Délégation native** : Support intégré pour les sous-agents
+- **Facturation** : allocation API
 
 ---
 
@@ -817,11 +932,14 @@ La CLI expose uniquement les commandes `tasks`. `list`, `run <pipeline> <prompt>
 
 - [ ] Toutes les tâches de la spec sont incluses dans le lot
 - [ ] Aucune dépendance externe non résolue
-- [ ] Chaque tâche a un agent valide (`pi` ou `codex`)
+- [ ] Chaque tâche a un agent valide (`pi`, `codex` ou `vibe`)
+- [ ] Chaque tâche Codex ou Vibe nomme un modèle qui existe (alias Vibe déclaré pour Vibe) : un alias inconnu échoue, il n'est jamais remplacé en silence
+- [ ] Le runtime de chaque tâche correspond à sa facturation : `vibe` sur le forfait, `pi` et `codex` sur l'allocation API
 - [ ] Chaque prompt contient le texte complet du ticket + invocation du skill
 - [ ] Les interfaces de test approuvées sont incluses
 - [ ] Les fichiers d'entrée locaux sont déclarés dans `inputFiles`, présents au commit de base et couvrent toutes les partitions avec une provenance et une licence vérifiées
-- [ ] La tâche finale de vérification dépend de toutes les implémentations
+- [ ] Les `validationCommands` du projet sont déclarées dans le lot (validations échoées, exécutées à la clôture)
+- [ ] Aucune tâche de revue finale n'est attendue de Slopify : la clôture (validation, revue, correction, fermeture) est le geste de l'Agent Hôte ([ADR 0019](../adr/0019-no-final-review-task-in-the-batch.md))
 - [ ] La spec et le batch sont figés avant lancement
 - [ ] Le dépôt hôte est préservé (branche de travail inchangée)
 - [ ] Les preuves sont conservées et accessibles
@@ -849,6 +967,7 @@ Slopify **fournit** :
 
 Pi **doit** :
 - Vérifier la complétude du lot avant soumission
+- Clôturer dans l'ordre validation, revue de code, corrections, fermeture des tickets — ce geste d'Agent Host reste le sien ([ADR 0019](../adr/0019-no-final-review-task-in-the-batch.md))
 - Bloquer sur les prérequis externes non résolus
 - Suivre le run et expliquer les échecs
 - Présenter les preuves et les limitations
@@ -863,7 +982,7 @@ Pi **ne doit pas** :
 
 ---
 
-*Document version: 1.0 - Aligné sur Slopify V2 spec et ADR 0007-0011*
+*Document version: 1.1 - Aligné sur Slopify V2 spec, ADR 0007-0011 et ADR 0019*
 
 ## Vérification et santé des processus de test
 

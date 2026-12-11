@@ -1,8 +1,10 @@
 ---
-status: accepted
+status: superseded
 ---
 
 # Remplacer Vibe par Pi/Codex pour la V2
+
+**Note (décision remplacée) :** Le périmètre des implémenteurs est remplacé depuis l'[ADR 0020 : Ajouter Vibe comme troisième agent d'exécution](0020-add-vibe-as-a-third-execution-agent.md) : Pi et Codex ne sont plus les seuls agents d'implémentation, Vibe devient le troisième. Le reste de cette décision tient — Pi demeure le seul coordinateur, et Vibe n'est ni coordinateur ni point d'entrée.
 
 ## Contexte
 
@@ -65,4 +67,4 @@ Pour la **cible V2** :
 
 ## Statut
 
-**Accepté** - Décision utilisateur du 6 octobre 2026. Vibe reste historique, Pi/Codex sont les seuls agents V2.
+**Accepté** - Décision utilisateur du 6 octobre 2026, **remplacée sur le périmètre des implémenteurs** par l'[ADR 0020](0020-add-vibe-as-a-third-execution-agent.md) : Vibe reste historique comme coordinateur, et redevient un agent d'exécution aux côtés de Pi et Codex.

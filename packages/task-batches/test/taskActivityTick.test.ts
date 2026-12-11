@@ -74,7 +74,6 @@ test('chaque tick minute de tasks run produit un signal complet via le seam et u
   const started = gate(); const firstHold = gate(); const secondHold = gate();
   t.after(() => { firstHold.release(); secondHold.release(); });
   const f = await fixture(t, [task('narrated', 'pi')], async (id, sandbox, emit) => {
-    if (id === 'final-review') { await writeFile(path.join(sandbox, 'review.txt'), 'review'); return 0; }
     started.release();
     emit('Je lis la spécification figée');
     await firstHold.promise;
@@ -121,7 +120,6 @@ test("un événement JSONL coupé à la frontière du tick ne fuit jamais comme 
   const started = gate(); const firstHold = gate();
   t.after(() => { firstHold.release(); });
   const f = await fixture(t, [task('jsonl', 'pi')], async (id, sandbox, emit) => {
-    if (id === 'final-review') { await writeFile(path.join(sandbox, 'review.txt'), 'review'); return 0; }
     started.release();
     emit('Je lis la spécification figée');
     await firstHold.promise;
@@ -169,7 +167,6 @@ test("le tick s'arrête à l'interruption propagée et aucune reprise ne laisse 
   t.after(() => { firstHold.release(); resumedHold.release(); });
   let workRuns = 0;
   const f = await fixture(t, [task('work', 'pi')], async (id, sandbox, emit) => {
-    if (id === 'final-review') { await writeFile(path.join(sandbox, 'review.txt'), 'review'); return 0; }
     workRuns++;
     if (workRuns === 1) {
       started.release();
@@ -361,7 +358,6 @@ test('le tick se tait sans tâche active ni intégration', { timeout: 30000 }, a
   snapshot.integrationCommit = ahead;
   snapshot.tasks[0].status = 'succeeded';
   snapshot.tasks[0].attempts.push({ attemptId: 'settled-1', taskBaseCommit: snapshot.runBaseCommit, status: 'succeeded', integratedCommit: ahead });
-  snapshot.tasks[1].status = 'succeeded';
   await writeFile(path.join(runDirectory, 'state.json'), JSON.stringify(snapshot, null, 2));
   const resuming = f.service.resume(snapshot.runId);
   for (let minute = 0; minute < 40; minute++) await f.clock.advanceMinute();
@@ -377,7 +373,6 @@ test("aucune panne des sources ni de l'émission n'interrompt l'exécution d'une
   t.after(() => { hold.release(); secondHold.release(); });
   let resilientRuns = 0;
   const f = await fixture(t, [task('resilient', 'pi')], async (id, sandbox, emit, cwd) => {
-    if (id === 'final-review') { await writeFile(path.join(sandbox, 'review.txt'), 'review'); return 0; }
     resilientRuns++;
     if (resilientRuns === 1) {
       // Le log de la tentative devient illisible : la lecture échoue à chaque tick.
@@ -414,7 +409,6 @@ test('les traces de preuve gelées et les prompts restent intacts pendant que le
   const started = gate(); const hold = gate();
   t.after(() => { hold.release(); });
   const f = await fixture(t, [task('evidence', 'pi')], async (id, sandbox, emit) => {
-    if (id === 'final-review') { await writeFile(path.join(sandbox, 'review.txt'), 'review'); return 0; }
     started.release();
     emit('Narration de la tentative');
     await hold.promise;
@@ -430,7 +424,7 @@ test('les traces de preuve gelées et les prompts restent intacts pendant que le
   // Le prompt et la spécification figée traversent le mécanisme sans réécriture.
   assert.equal(state.tasks[0].prompt, 'evidence');
   assert.equal(state.context.specText, '# Approved specification');
-  assert.deepEqual(f.launched.sort(), ['evidence', 'final-review']);
+  assert.deepEqual(f.launched.sort(), ['evidence'], 'only the declared task ran');
   // Le journal du run, et lui seul, porte les signaux.
   const journal = await readAllActivitySignals(activityJournalPath(f.storePath, state.runId));
   assert.deepEqual(journal, f.signals);
@@ -482,7 +476,6 @@ test('un ActivitySink injecté reçoit chaque tick sans toucher au journal du ru
   const ticks: unknown[] = [];
   const { root, repo, head, skills, batchFile } = await prepareSlopifyFixture('slopify-activity-sink-', t, [task('sunk', 'pi')]);
   const execute = fakeSbxExecutor({ root, skills, sandboxes: new Map(), agent: async (id, sandbox, emit) => {
-    if (id === 'final-review') { await writeFile(path.join(sandbox, 'review.txt'), 'review'); return 0; }
     started.release();
     emit('Je lis la spécification figée');
     await hold.promise;

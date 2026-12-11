@@ -28,7 +28,7 @@ function emitActivitySignal(signal: ActivitySignal, json: boolean, output: { wri
 }
 
 export const taskBatchHelp = [
-  'Task batches (Pi / Codex):',
+  'Task batches (Pi / Codex / Vibe):',
   '  slopify tasks run <batch.json> [--cwd <repository>] [--store <directory>] [--base <ref>] [--mode <sandbox|local>] [--json]',
   '  slopify tasks status <run-id> [--cwd <repository>] [--store <directory>] [--json]',
   '  slopify tasks watch <run-id> [--cwd <repository>] [--store <directory>] [--interval <ms>] [--json]',
@@ -56,7 +56,9 @@ export const taskBatchHelp = [
   'Batch paths are relative to the calling directory; specFile is relative to the batch file.',
   'Optional inputFiles are repository-relative files; each must be committed at the selected run base.',
   'Batch defaults: {"agent":"codex","model":"gpt-6-luna","effort":"medium"}; each task may override agent, model and effort.',
-  'Model and effort apply to Codex tasks. Pi keeps its configured model and rejects task-level model/effort overrides.',
+  'Effort applies to Codex and Vibe tasks. A Vibe task maps it to its reasoning level, fixed when the session opens: a correction cycle resumes that session and cannot change the level or the alias.',
+  'Model and effort apply to Codex tasks. A Vibe task\'s model is a Vibe alias passed as --model, and an alias Vibe does not know fails explicitly instead of falling back. Pi keeps its configured model and rejects task-level model/effort overrides.',
+  'Run budgets (turns, tokens, priceUsd, durationSeconds) are declared once in .slopify/runtime.yaml, frozen with the run and applied to every Vibe invocation; the run state echoes the caps that applied.',
 ].join('\n');
 
 
@@ -182,15 +184,17 @@ export async function runTaskBatchCli(
     let lastProgress = '';
     const onUpdate = action === 'status' || action === 'watch' || action === 'conflict' || action === 'resolution' || action === 'clean' ? undefined
       : (snapshot: TaskBatchSnapshot) => {
-        const { progress, issues, nextActions } = taskBatchReport(snapshot, storePath);
-        const tasks = snapshot.tasks.map(task => ({ id: task.id, agent: task.agent, ...(task.model ? { model: task.model } : {}), ...(task.effort ? { effort: task.effort } : {}), status: task.status }));
+        const { progress, issues, nextActions, tasks: reported } = taskBatchReport(snapshot, storePath);
+        // L'avancement nomme le runtime et le modèle comme le rapport : le modèle observé prime,
+        // et un lot mixte Pi/Codex/Vibe reste lisible pendant l'exécution.
+        const tasks = reported.map(task => ({ id: task.id, agent: task.agent, ...(task.selection.model ? { model: task.selection.model } : {}), ...(task.effort ? { effort: task.effort } : {}), status: task.status }));
         const fingerprint = JSON.stringify({ runId: snapshot.runId, status: snapshot.status, progress, issues, tasks, nextActions });
         if (fingerprint === lastProgress) return;
         lastProgress = fingerprint;
         output.writeError(json ? JSON.stringify({ type: 'progress', runId: snapshot.runId, status: snapshot.status,
           updatedAt: snapshot.updatedAt, progress, tasks, issues, nextActions })
           : `Run ${snapshot.runId}: ${snapshot.status} (${progress.phase}); ${progress.counts.succeeded}/${progress.total} integrated; running: ${progress.activeTaskIds.join(', ') || 'none'}; awaiting integration: ${progress.awaitingIntegrationTaskIds.join(', ') || 'none'}\n`
-            + tasks.map(task => `${task.id}: ${task.status} (${task.agent}${task.model ? `, ${task.model}` : ''}${task.effort ? `, effort ${task.effort}` : ''})`).join(', ')
+            + tasks.map(task => `${task.id}: ${task.status} (runtime ${task.agent}${task.model ? `, model ${task.model}` : ''}${task.effort ? `, effort ${task.effort}` : ''})`).join(', ')
             + issues.filter(issue => issue.severity !== 'info' && !issue.historical).map(issue => `\n[${issue.code}] ${issue.taskId ?? 'run'}: ${issue.message}`).join(''));
       };
     const onActivitySignal = action === 'status' || action === 'watch' || action === 'conflict' || action === 'resolution' || action === 'clean' ? undefined

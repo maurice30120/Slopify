@@ -1,10 +1,34 @@
 import * as path from 'node:path';
 import type { TaskBatchSnapshot, TaskBatchDiagnostic, BatchTaskState } from './taskBatch.js';
 import type { ActivitySignal } from '@slopify/activity';
+import type { TaskAgent, TaskEffort, TaskRunBudgets } from '@slopify/execution';
 import type { TaskWorkerPoolConfig, TaskWorkerState, TaskWorkerStatus } from '@slopify/execution-sandbox';
 
 /** Durable task status tally; every manifest task is counted exactly once. */
 type BatchTaskCounts = Record<BatchTaskState['status'], number>;
+
+/**
+ * Runtime et modèle d'une tâche, nommés ensemble : `model` porte ce que les preuves de la
+ * tentative nomment, `declaredModel` l'alias que la tâche a déclaré quand il diffère de celui qui
+ * a servi, et `requestedModel` l'alias passé à l'agent sans qu'aucune preuve ne le confirme. La
+ * sélection relevée par l'agent (#211) en est la seule source.
+ */
+export interface BatchTaskSelectionView {
+  /** Runner qui a exécuté la tâche. */
+  runtime: TaskAgent;
+  /** Modèle que les preuves nomment ; absent quand rien ne l'a observé. */
+  model?: string;
+  /** Modèle déclaré par la tâche, présent seulement quand il diffère de celui qui a servi. */
+  declaredModel?: string;
+  /** Alias passé à l'agent sans preuve : demandé, jamais observé, donc jamais imprimé comme `model`. */
+  requestedModel?: string;
+  /** Effort demandé par la tâche, quand elle en déclare un. */
+  effort?: TaskEffort;
+  /** Niveau de raisonnement effectivement appliqué, relevé dans les preuves. */
+  reasoningEffort?: string;
+  /** Provenance du niveau de raisonnement : observé, ou celui demandé à l'invocation. */
+  source?: 'export' | 'requested';
+}
 
 export interface BatchIssue extends TaskBatchDiagnostic {
   severity: 'info' | 'warning' | 'error';
@@ -83,8 +107,8 @@ export interface BatchReliabilityView {
   wallClockMs?: number;
   /** Cumulative execution time of the recorded attempts (each counted once, overlaps included); diagnostic only, never a threshold. */
   activeExecutionMs?: number;
-  /** Manifest accounting (#111): every declared task stays counted, including the generated final review. */
-  manifest: { batchTasks: number; finalReview: number; total: number; counted: number };
+  /** Manifest accounting (#111): every declared task stays counted; no synthetic final review is added. */
+  manifest: { tasks: number; counted: number };
 }
 
 /** A worker replaced during the batch counts every worker taken out of service before its creation. */
@@ -102,6 +126,27 @@ function workerPoolView(snapshot: TaskBatchSnapshot): BatchWorkerPoolView | unde
     occupancy,
     replacements: replacementTotal(views),
     workers: views,
+  };
+}
+
+/** Runtime, modèle et effort d'une tâche ; le rapport texte et le rapport JSON en dérivent tous deux. */
+function taskSelection(task: BatchTaskState): BatchTaskSelectionView {
+  const observed = task.attempts.at(-1)?.agentSelection;
+  // Une sélection publiée fait foi : `model` ne porte que ce que les preuves nomment, et l'alias
+  // demandé garde son propre champ. Un agent sans sélection publiée (Pi, Codex) reste nommé par le
+  // modèle que son runtime applique.
+  const requestedModel = observed?.requestedModel;
+  const model = observed ? observed.model : task.model;
+  const declaredModel = requestedModel !== undefined || task.model === undefined || task.model === model
+    ? undefined : task.model;
+  return {
+    runtime: task.agent,
+    ...(model ? { model } : {}),
+    ...(declaredModel ? { declaredModel } : {}),
+    ...(requestedModel ? { requestedModel } : {}),
+    ...(task.effort ? { effort: task.effort } : {}),
+    ...(observed?.reasoningEffort ? { reasoningEffort: observed.reasoningEffort } : {}),
+    ...(observed?.source ? { source: observed.source } : {}),
   };
 }
 
@@ -133,13 +178,12 @@ function reliabilityView(snapshot: TaskBatchSnapshot, counts: BatchTaskCounts,
 
 /**
  * Manifest accounting: the batch never shrinks its workload to look faster —
- * every task of the frozen manifest plus the generated final review stays
- * counted, and `counted` proves that no task status is hidden from the report.
+ * every task of the frozen manifest stays counted, and `counted` proves that no
+ * task status is hidden from the report. No final review task is generated.
  */
 function manifestView(snapshot: TaskBatchSnapshot, counts: BatchTaskCounts): BatchReliabilityView['manifest'] {
-  const finalReview = snapshot.tasks.filter(task => task.source === 'final-review').length;
   const counted = Object.values(counts).reduce((total, count) => total + count, 0);
-  return { batchTasks: snapshot.tasks.length - finalReview, finalReview, total: snapshot.tasks.length, counted };
+  return { tasks: snapshot.tasks.length, counted };
 }
 }
 
@@ -246,6 +290,31 @@ function formatCheckpointIntegrity(reliability: BatchReliabilityView): string[] 
 /** Plural forms stay readable for 0, 1 and many; one shared helper instead of repeated ternaries. */
 function plural(count: number, one: string, many: string): string {
   return count === 1 ? one : many;
+}
+
+/**
+ * Commandes de validation déclarées par le lot : échoées telles quelles pour
+ * l'Agent Hôte, qui exécute la clôture sur la branche d'intégration ; aucun
+ * worker ne les exécute (ADR 0019). Rien n'est rendu sans commande déclarée.
+ */
+function formatValidationCommands(validationCommands: string[] | undefined): string[] {
+  if (!validationCommands?.length) return [];
+  return ['Validation commands (declared by the batch, run by the host at closing, from the integration branch root):',
+    ...validationCommands.map(command => `  ${command}`)];
+}
+
+/**
+ * Les plafonds effectivement appliqués, tels qu'ils ont été figés à la création du run : un
+ * opérateur doit pouvoir lire la borne qui a arrêté une invocation sans ouvrir la configuration.
+ */
+function formatRunBudgets(budgets: TaskRunBudgets | undefined): string[] {
+  if (!budgets) return [];
+  return ['Run budgets (declared once in .slopify/runtime.yaml, frozen with the run, applied to every Vibe invocation):',
+    ...(budgets.turns === undefined ? [] : [`  turns: ${budgets.turns}`]),
+    ...(budgets.tokens === undefined ? [] : [`  tokens: ${budgets.tokens}`]),
+    ...(budgets.priceUsd === undefined ? [] : [`  price: ${budgets.priceUsd} USD`]),
+    ...(budgets.durationSeconds === undefined ? [] : [`  duration: ${budgets.durationSeconds} s`]),
+  ];
 }
 
 /** One rendered reliability line; plural forms stay readable for 0, 1 and many. */
@@ -385,7 +454,10 @@ export function taskBatchReport(snapshot: TaskBatchSnapshot, storePath?: string,
     });
   }
   const workerPool = workerPoolView(snapshot);
-  return { ...snapshot, progress, issues, nextActions, reliability: reliabilityView(snapshot, counts, workerPool),
+  // Le rapport JSON nomme le runtime et le modèle de chaque tâche, comme le rapport texte : la
+  // tâche déclarée reste entière, la sélection effective s'ajoute à côté.
+  const tasks = snapshot.tasks.map(task => ({ ...task, selection: taskSelection(task) }));
+  return { ...snapshot, tasks, progress, issues, nextActions, reliability: reliabilityView(snapshot, counts, workerPool),
     ...(workerPool ? { workerPool } : {}), ...(activitySignals?.length ? { activitySignals } : {}) };
 }
 
@@ -471,7 +543,15 @@ export function displayCommand(command: string[]): string {
 
 function taskDetails(task: BatchTaskState): string[] {
   const attempt = task.attempts.at(-1);
-  const config = [task.agent, task.model, task.effort ? `effort ${task.effort}` : undefined].filter(Boolean).join(', ');
+  // Le runtime et le modèle qui a servi sont nommés côte à côte ; l'effort déclaré les complète.
+  const selection = taskSelection(task);
+  // Un alias non observé est nommé comme demandé : le mot « model » seul reste réservé aux preuves.
+  const model = selection.model === undefined
+    ? selection.requestedModel === undefined ? undefined : `model ${selection.requestedModel} (as requested)`
+    : selection.declaredModel === undefined ? `model ${selection.model}`
+      : `model ${selection.model} (declared ${selection.declaredModel})`;
+  const config = [`runtime ${selection.runtime}`, model, selection.effort ? `effort ${selection.effort}` : undefined]
+    .filter(Boolean).join(', ');
   const lines = [`${task.id}: ${task.status} (${config})${attempt ? ` — attempt ${task.attempts.length}: ${attempt.attemptId}` : ''}`];
   if (task.blockedBy?.length) lines.push(`  Blocked by: ${task.blockedBy.join(', ')}`);
   if (attempt?.exitCode !== undefined) lines.push(`  Agent exit code: ${attempt.exitCode}`);
@@ -485,6 +565,13 @@ function taskDetails(task: BatchTaskState): string[] {
   if (attempt?.resource) lines.push(`  Sandbox: ${attempt.resource.sandboxName} (${attempt.resourceState ?? 'unknown'})`);
   if (attempt?.resource?.workerId) lines.push(`  Worker: ${attempt.resource.workerId}`);
   if (attempt?.resource?.worktreePath) lines.push(`  Worktree: ${attempt.resource.worktreePath}`);
+  // Le niveau de raisonnement ne double pas le modèle déjà nommé : la ligne ne dit que ce que
+  // l'en-tête de la tâche ne peut pas dire, et d'où vient la valeur.
+  if (selection.reasoningEffort) {
+    const origin = selection.source === 'export' ? ' (observed in the export)'
+      : selection.source === 'requested' ? ' (as requested)' : '';
+    lines.push(`  Agent selection: reasoning ${selection.reasoningEffort}${origin}`);
+  }
   return lines;
 }
 
@@ -506,9 +593,10 @@ export function formatTaskBatchReport(snapshot: TaskBatchSnapshot, storePath?: s
     ...(report.reliability.activeExecutionMs !== undefined
       ? [`Active execution: ${report.reliability.activeExecutionMs} ms across recorded attempts (diagnostic only; `
         + `no time threshold can fail the batch)`] : []),
-    `Manifest: ${report.reliability.manifest.batchTasks} manifest task${plural(report.reliability.manifest.batchTasks, '', 's')} `
-      + `+ ${report.reliability.manifest.finalReview} final review = ${report.reliability.manifest.total} task${plural(report.reliability.manifest.total, '', 's')}, `
+    `Manifest: ${report.reliability.manifest.tasks} task${plural(report.reliability.manifest.tasks, '', 's')}, `
       + `${report.reliability.manifest.counted} accounted; coverage is never hidden to look faster`,
+    ...formatValidationCommands(snapshot.validationCommands),
+    ...formatRunBudgets(snapshot.budgets),
     `Integration branch: ${snapshot.integrationBranch}`,
     `Integration commit: ${snapshot.integrationCommit ?? snapshot.runBaseCommit}`,
     ...formatActivitySignalWindow(activitySignals ?? []),

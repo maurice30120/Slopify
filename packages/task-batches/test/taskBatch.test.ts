@@ -44,7 +44,7 @@ test('reports all malformed fields and task graph references before creating any
   await writeFile(f.batchFile, JSON.stringify({
     specFile: 12,
     tasks: [
-      { id: 'a', prompt: '', dependsOn: ['a', 'missing'], agent: 'vibe' },
+      { id: 'a', prompt: '', dependsOn: ['a', 'missing'], agent: 'gemini' },
       { id: 'a', prompt: 3, dependsOn: 'a', agent: 'codex', source: '' },
     ],
   }));
@@ -101,34 +101,81 @@ function batch(tasks: Array<{ id: string; dependsOn: string[] }> = [{ id: 'imple
   };
 }
 
-test('the final review inherits the batch defaults, not the first task overrides', async (t) => {
+test('a batch accepts the Vibe agent on a task and in the batch defaults', async (t) => {
   const f = await fixture(t);
   await writeFile(path.join(f.root, 'spec.md'), '# Spec');
   await writeFile(f.batchFile, JSON.stringify({
     specFile: 'spec.md',
-    defaults: { agent: 'codex', model: 'batch-default-model', effort: 'high' },
-    tasks: [
-      { id: 'first', agent: 'codex', model: 'first-task-model', effort: 'low', dependsOn: [], prompt: 'first', source: 'first.md' },
-      { id: 'second', agent: 'codex', dependsOn: ['first'], prompt: 'second', source: 'second.md' },
-    ],
+    defaults: { agent: 'vibe' },
+    tasks: [{ id: 'defaulted', dependsOn: [], prompt: 'defaulted', source: 'defaulted.md' }],
   }));
-  const snapshot = await f.service.run(f.batchFile, { execute: false });
-  const finalReview = snapshot.tasks.at(-1)!;
-  assert.equal(finalReview.source, 'final-review');
-  assert.equal(finalReview.agent, 'codex');
-  assert.equal(finalReview.model, 'batch-default-model', 'the final review applies the batch defaults');
-  assert.equal(finalReview.effort, 'high', 'the final review applies the batch defaults');
-  assert.equal(snapshot.tasks[0].model, 'first-task-model', 'task overrides keep precedence over defaults');
+  const fromDefaults = await f.service.run(f.batchFile, { execute: false });
+  assert.deepEqual(fromDefaults.tasks.map(task => task.agent), ['vibe'],
+    'defaults.agent accepts Vibe for a task that declares no agent of its own');
+
   await writeFile(f.batchFile, JSON.stringify({
     specFile: 'spec.md',
-    tasks: [{ id: 'only', agent: 'pi', dependsOn: [], prompt: 'only', source: 'only.md' }],
+    defaults: { agent: 'codex', model: 'gpt-6-luna' },
+    tasks: [{ id: 'declared', agent: 'vibe', dependsOn: [], prompt: 'declared', source: 'declared.md' }],
   }));
   const service = new TaskBatchService({ repositoryPath: f.repo, storePath: path.join(f.root, 'other-runs') });
-  const fallback = await service.run(f.batchFile, { execute: false });
-  const fallbackReview = fallback.tasks.at(-1)!;
-  assert.equal(fallbackReview.agent, 'pi', 'without defaults the final review falls back to the manifest frontier');
-  assert.equal(fallbackReview.model, undefined);
-  assert.equal(fallbackReview.effort, undefined);
+  const fromTask = await service.run(f.batchFile, { execute: false });
+  assert.equal(fromTask.tasks[0].agent, 'vibe', 'a task-level Vibe agent overrides the Codex default');
+  assert.equal(fromTask.tasks[0].model, undefined, 'Codex model defaults are not inherited by a Vibe task');
+});
+
+test('an unknown agent is refused by naming every accepted agent', async (t) => {
+  const f = await fixture(t);
+  await writeFile(path.join(f.root, 'spec.md'), '# Spec');
+  const cases = [
+    [{ specFile: 'spec.md', tasks: [{ id: 'x', agent: 'gemini', dependsOn: [], prompt: 'x', source: 'x.md' }] }, 'invalid_agent', 'tasks[0].agent'],
+    [{ specFile: 'spec.md', defaults: { agent: 'gemini' }, tasks: [{ id: 'x', dependsOn: [], prompt: 'x', source: 'x.md' }] },
+      'invalid_default_agent', 'defaults.agent'],
+  ] as const;
+  for (const [input, code, at] of cases) {
+    await writeFile(f.batchFile, JSON.stringify(input));
+    await assert.rejects(f.service.run(f.batchFile), (error: unknown) => {
+      assert.ok(error instanceof TaskBatchValidationError);
+      const diagnostic = error.diagnostics.find((candidate) => candidate.code === code);
+      assert.ok(diagnostic, `expected ${code} in ${error.diagnostics.map((candidate) => candidate.code).join(', ')}`);
+      assert.equal(diagnostic.path, at);
+      assert.match(diagnostic.message, /pi, codex or vibe/, 'the refusal names every accepted agent');
+      return true;
+    });
+  }
+  await assert.rejects(readdir(f.storePath), { code: 'ENOENT' });
+});
+
+test('a Vibe task keeps the model alias and the effort it was given', async (t) => {
+  const f = await fixture(t);
+  await writeFile(path.join(f.root, 'spec.md'), '# Spec');
+  await writeFile(f.batchFile, JSON.stringify({
+    specFile: 'spec.md',
+    tasks: [{ id: 'vibe-work', agent: 'vibe', model: 'mistral-large-4-0', dependsOn: [], prompt: 'work', source: 'work.md' }],
+  }));
+  const declared = await f.service.run(f.batchFile, { execute: false });
+  assert.equal(declared.tasks[0].agent, 'vibe');
+  assert.equal(declared.tasks[0].model, 'mistral-large-4-0', 'the manifest keeps the alias the task declared');
+  // L'effort, lui, est honoré : il est traduit en niveau de raisonnement et figé dans l'état du run.
+  await writeFile(f.batchFile, JSON.stringify({
+    specFile: 'spec.md',
+    defaults: { agent: 'vibe', model: 'mistral-medium-3.5', effort: 'medium' },
+    tasks: [{ id: 'vibe-work', dependsOn: [], prompt: 'work', source: 'work.md' }],
+  }));
+  const defaulted = await f.service.run(f.batchFile, { execute: false });
+  assert.equal(defaulted.tasks[0].effort, 'medium', 'a Vibe task keeps the effort it was given');
+  assert.equal(defaulted.tasks[0].model, 'mistral-medium-3.5', 'a default written for Vibe is inherited');
+  // Un alias vide reste refusé : le manifeste nomme l'alias, il ne l'invente jamais.
+  await writeFile(f.batchFile, JSON.stringify({
+    specFile: 'spec.md',
+    tasks: [{ id: 'vibe-work', agent: 'vibe', model: '  ', dependsOn: [], prompt: 'work', source: 'work.md' }],
+  }));
+  await assert.rejects(f.service.run(f.batchFile), (error: unknown) => {
+    assert.ok(error instanceof TaskBatchValidationError);
+    assert.deepEqual(error.diagnostics.map(diagnostic => diagnostic.code), ['invalid_model']);
+    assert.match(error.diagnostics[0].message, /Vibe model alias/);
+    return true;
+  });
 });
 
 test('a dependency cycle is refused with the participating task IDs', async (t) => {
@@ -218,15 +265,8 @@ test('a mixed-agent batch freezes its spec, prompts, references and chosen Git b
   assert.equal(state.runBaseCommit, baseCommit);
   assert.equal(state.context.specText, '# Approved spec\nUse Pi and Codex.\n');
   assert.equal(await readFile(state.context.specFile, 'utf8'), state.context.specText);
-  assert.deepEqual(state.tasks.slice(0, -1).map(({ id, prompt, source, agent, dependsOn, status }) => ({ id, prompt, source, agent, dependsOn, status })),
-    input.tasks.map((task) => ({ ...task, status: 'pending' })));
-  const finalReview = state.tasks.at(-1)!;
-  assert.equal(finalReview.id, 'final-review');
-  assert.equal(finalReview.agent, 'codex');
-  assert.equal(finalReview.source, 'final-review');
-  assert.deepEqual(finalReview.dependsOn, ['codex-work', 'pi-review']);
-  assert.equal(finalReview.status, 'pending');
-  assert.match(finalReview.prompt, /code-review au diff complet/);
+  assert.deepEqual(state.tasks.map(({ id, prompt, source, agent, dependsOn, status }) => ({ id, prompt, source, agent, dependsOn, status })),
+    input.tasks.map((task) => ({ ...task, status: 'pending' })), 'the run holds the declared tasks only, with no synthetic review');
   assert.equal(await readFile(path.join(f.repo, 'initial.txt'), 'utf8'), 'user changes\n');
   assert.equal(execFileSync('git', ['-C', f.repo, 'rev-parse', 'HEAD']).toString().trim(), hostHead);
 });

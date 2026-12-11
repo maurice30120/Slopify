@@ -3,12 +3,13 @@ import { appendFileSync } from 'node:fs';
 import { mkdir, writeFile, readFile, copyFile, readdir, rename } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import * as path from 'node:path';
-import { createNodeSubprocessExecutor, type SubprocessExecutor, type SubprocessRequest, type SubprocessResult, type TaskAgentAdapter, type TaskDiagnostic, type TaskExecutor, type TaskExecutionRequest, type TaskExecutionResource, type TaskExecutionResult } from '@slopify/execution';
+import { agentRuntimeUnavailable, createEvidenceWriter, createNodeSubprocessExecutor, redactSecrets, type SubprocessExecutor, type SubprocessRequest, type SubprocessResult, type TaskAgentAdapter, type TaskDiagnostic, type TaskExecutor, type TaskExecutionRequest, type TaskExecutionResource, type TaskExecutionResult } from '@slopify/execution';
 import { GitOperations } from '@slopify/git';
 import type { TaskAgentContext } from '@slopify/execution';
 import { SbxPreflight } from './sbxPreflight.js';
 import { codexAdapter } from '@slopify/agent-codex';
 import { createPiTaskAdapter } from '@slopify/agent-pi';
+import { createVibeTaskAdapter } from '@slopify/agent-vibe';
 
 
 
@@ -27,7 +28,7 @@ export class DockerTaskExecutor implements TaskExecutor {
   constructor(options: DockerTaskExecutorOptions = {}) {
     this.executor = options.executor ?? createNodeSubprocessExecutor();
     if (options.pool) this.pool = new TaskWorkerPool(this.executor,options.pool,options.onWorkers);
-    this.adapters = new Map([...(options.adapters ?? []), codexAdapter, createPiTaskAdapter()].map(a => [a.agent,a]));
+    this.adapters = new Map([...(options.adapters ?? []), codexAdapter, createPiTaskAdapter(), createVibeTaskAdapter()].map(a => [a.agent,a]));
   }
 /** Coordonne cette étape du cycle de vie du pipeline, en préservant l'état durable et les erreurs observables. */
   async prepareRun(request: {runId:string;workspacePath:string;signal?:AbortSignal}):Promise<void> {
@@ -50,20 +51,27 @@ export class DockerTaskExecutor implements TaskExecutor {
     const reportPath=path.join(request.resultDirectory,'report.md');
     const eventsPath=path.join(request.resultDirectory,'commands.jsonl');
     await Promise.all([stdoutPath,stderrPath,eventsPath].map(p=>writeFile(p,'',{mode:0o600})));
+    // Toute preuve que Slopify écrit est rédigée au fil de l'eau, avant l'écriture, pour tous les
+    // agents : les flux bruts, le journal de commandes et les preuves normalisées suivent une seule
+    // règle, et aucun agent ne garde ses octets d'origine.
+    const stdoutWriter=createEvidenceWriter(stdoutPath);
+    const stderrWriter=createEvidenceWriter(stderrPath);
+    const logStream=(stream:'stdout'|'stderr',chunk:string)=>(stream==='stdout'?stdoutWriter:stderrWriter).write(chunk);
+    const logEvent=(event:Record<string,unknown>)=>appendFileSync(eventsPath,JSON.stringify(redactSecrets(event))+'\n');
     let lease:WorkerLease|undefined;
     const logged:SubprocessExecutor=async subprocess=>{
 /** Coordonne cette étape du cycle de vie du pipeline, en préservant l'état durable et les erreurs observables. */
-      appendFileSync(eventsPath,JSON.stringify({type:'start',command:subprocess.command,args:subprocess.args,time:new Date().toISOString()})+'\n');
+      logEvent({type:'start',command:subprocess.command,args:subprocess.args,time:new Date().toISOString()});
       const seen={stdout:false,stderr:false};
       const runCommand=lease ? (command:SubprocessRequest)=>this.pool!.rewriteThroughWorker(lease!,command) : this.executor;
       const result=await runCommand({...subprocess,onOutput:(stream,chunk)=>{
-        seen[stream]=true;appendFileSync(stream==='stdout'?stdoutPath:stderrPath,chunk);
+        seen[stream]=true;logStream(stream,chunk);
         subprocess.onOutput?.(stream,chunk);
       }});
-      if(!seen.stdout)appendFileSync(stdoutPath,result.stdout);
-      if(!seen.stderr)appendFileSync(stderrPath,result.stderr);
+      if(!seen.stdout)stdoutWriter.write(result.stdout);
+      if(!seen.stderr)stderrWriter.write(result.stderr);
 /** Coordonne cette étape du cycle de vie du pipeline, en préservant l'état durable et les erreurs observables. */
-      appendFileSync(eventsPath,JSON.stringify({type:'end',exitCode:result.exitCode,time:new Date().toISOString()})+'\n');
+      logEvent({type:'end',exitCode:result.exitCode,time:new Date().toISOString()});
       return result;
     };
     const command=(args:string[])=>logged({command:'sbx',args,cwd:request.workspacePath,stdin:'ignore',signal:request.signal});
@@ -75,7 +83,15 @@ export class DockerTaskExecutor implements TaskExecutor {
     let checkpoint:TaskExecutionResult['checkpoint'];
     try {
       const adapter=this.adapters.get(request.agent);
-      if(!adapter)throw new Error(`Agent ${request.agent} is unavailable.`);
+      // Un agent déclaré sans adaptateur échoue explicitement, avant toute commande sbx :
+      // le manifeste reste valide, c'est le runtime qui manque.
+      if(!adapter){
+        const unavailable=agentRuntimeUnavailable(request.agent);
+        diagnostics.push(unavailable);
+        stderrWriter.write(unavailable.message+'\n');
+        await writeFile(reportPath,'Execution failed: '+unavailable.message,{mode:0o600});
+        return {exitCode:1,stdoutPath,stderrPath,reportPath,diagnostics};
+      }
       const sandboxName='slopify-'+createHash('sha256').update(`${request.runId}/${request.taskId}/${request.attemptId}`).digest('hex').slice(0,24);
       await this.prepareRun(request);
       lease=await this.pool?.acquire(request);
@@ -88,9 +104,9 @@ export class DockerTaskExecutor implements TaskExecutor {
         'Read the full frozen spec: '+path.join(containerContextPath,'spec.md'),
         'Task baseline: '+request.taskBaseCommit+'; run baseline: '+request.runBaseCommit+'.',
         'Use the official implement skill and its referenced resources. The ticket prompt is unchanged.',
-        'TDD interfaces in the ticket are approved. Follow one red/green behavior at a time, targeted validation, full suite, then commit. Independent per-ticket Standards/Spec reviews are not required; the batch performs one final combined review of the integration branch.',
+        'TDD interfaces in the ticket are approved. Follow one red/green behavior at a time, targeted validation, full suite, then commit. Independent per-ticket Standards/Spec reviews are not required; the host runs one combined code review on the integration branch when it closes the batch.',
         'Read all applicable AGENTS.md and repository standards before implementation.',
-        (lease?'Host-side raw execution traces (outside the task container, preserved by the harness; do not try to read them from inside): ':'Actual live raw execution traces: ')+stdoutPath+' and '+stderrPath+'. Observed harness commands: '+eventsPath+'. Keep them intact as evidence for the final combined review.',
+        (lease?'Host-side raw execution traces (outside the task container, preserved by the harness; do not try to read them from inside): ':'Actual live raw execution traces: ')+stdoutPath+' and '+stderrPath+'. Observed harness commands: '+eventsPath+'. Keep them intact as evidence for the host closing review.',
         'Your own native Codex rollout is preserved automatically from $HOME/.codex/sessions; parent and reviewer rollouts live outside this container and the harness collects them itself. Treat reports as declarations: state missing process/delegation evidence as a finding in your final message, not as a task failure; the verdict follows only the required validations and the completeness of the work. End with factual validations, commits and blockers.',
         'Uncommitted user changes are excluded from this private checkout.',
         'End your final assistant message with exactly one standalone line: SLOPIFY_RESULT={"status":"succeeded"} or SLOPIFY_RESULT={"status":"failed","reason":"concrete remaining blocker"}.',
@@ -136,9 +152,13 @@ export class DockerTaskExecutor implements TaskExecutor {
       const message=error instanceof Error?error.message:String(error);
       diagnostics.push({code:request.signal?.aborted?'interrupted':'execution_failed',message});
 /** Coordonne cette étape du cycle de vie du pipeline, en préservant l'état durable et les erreurs observables. */
-      appendFileSync(stderrPath,message+'\n');
+      stderrWriter.write(message+'\n');
       await writeFile(reportPath,'Execution failed: '+message,{mode:0o600});
       return {exitCode:1,checkpoint,stdoutPath,stderrPath,reportPath,resource,diagnostics};
+    } finally {
+      // Les flux en attente sont vidés ici : la dernière ligne incomplète entre dans la preuve.
+      stdoutWriter.close();
+      stderrWriter.close();
     }
   }
 /** Termine cette étape du cycle de vie et libère les ressources qui lui appartiennent. */
@@ -146,7 +166,7 @@ export class DockerTaskExecutor implements TaskExecutor {
   async cleanup(resource:TaskExecutionResource):Promise<void> {
     if(resource.workerId && await this.pool?.cleanup(resource)) return;
     const result=await this.executor({command:'sbx',args:['rm','--force',resource.sandboxName],cwd:resource.diagnosticsDirectory??process.cwd(),stdin:'ignore'});
-    if(resource.diagnosticsDirectory)appendFileSync(path.join(resource.diagnosticsDirectory,'commands.jsonl'),JSON.stringify({type:'cleanup',args:['rm','--force',resource.sandboxName],exitCode:result.exitCode,stdout:result.stdout,stderr:result.stderr})+'\n');
+    if(resource.diagnosticsDirectory)appendFileSync(path.join(resource.diagnosticsDirectory,'commands.jsonl'),JSON.stringify(redactSecrets({type:'cleanup',args:['rm','--force',resource.sandboxName],exitCode:result.exitCode,stdout:result.stdout,stderr:result.stderr}))+'\n');
     if(result.exitCode!==0)throw new Error(result.stderr||'Sandbox cleanup failed.');
   }
 }

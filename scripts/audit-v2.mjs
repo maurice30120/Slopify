@@ -15,7 +15,7 @@ for (const dir of directories) {
   packages.set(manifest.name, { dir, manifest });
 }
 const expected = ['@slopify/execution', '@slopify/git', '@slopify/activity', '@slopify/agent-codex',
-  '@slopify/agent-pi', '@slopify/execution-sandbox', '@slopify/execution-local',
+  '@slopify/agent-pi', '@slopify/agent-vibe', '@slopify/execution-sandbox', '@slopify/execution-local',
   '@slopify/task-batches', '@slopify/project-init', 'slopify'];
 for (const name of expected) if (!packages.has(name)) throw new Error('Missing V2 workspace: ' + name);
 if (packages.size !== expected.length) throw new Error('Unexpected workspace: ' + [...packages.keys()].join(', '));
@@ -54,4 +54,4 @@ async function scan(dir) {
   }
 }
 for (const { dir } of packages.values()) await scan(path.join(root, dir, 'src'));
-console.log('V2 architecture audit passed: 10 workspaces, public exports, no production cycles or private imports.');
+console.log('V2 architecture audit passed: 11 workspaces, public exports, no production cycles or private imports.');

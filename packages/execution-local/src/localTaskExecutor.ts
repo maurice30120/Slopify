@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { mkdir, readFile, writeFile, rename, readdir } from 'node:fs/promises';
 import * as path from 'node:path';
-import { createNodeSubprocessExecutor, type SubprocessExecutor, type TaskDiagnostic, type TaskExecutor, type TaskExecutionRequest, type TaskExecutionResult, type TaskExecutionResource, type TaskAgent } from '@slopify/execution';
+import { createEvidenceWriter, createNodeSubprocessExecutor, redactSecrets, type SubprocessExecutor, type TaskDiagnostic, type TaskExecutor, type TaskExecutionRequest, type TaskExecutionResult, type TaskExecutionResource, type TaskAgent } from '@slopify/execution';
 import type { LocalAgentRunRequest, LocalAgentRunResult, LocalAgentRunner } from '@slopify/execution';
 export type { LocalAgentRunRequest, LocalAgentRunResult, LocalAgentRunner } from '@slopify/execution';
 import { readLocalProcessIdentity, inspectLocalProcessGroup, type LocalProcessIdentity } from './localProcessIdentity.js';
@@ -11,7 +11,8 @@ export { readLocalProcessIdentity, inspectLocalProcess, inspectLocalProcessGroup
 export type { LocalProcessIdentity, LocalProcessLiveness } from './localProcessIdentity.js';
 
 
-import { agentOutcomeDiagnostics } from '@slopify/execution';
+import { agentOutcomeDiagnostics, agentRuntimeUnavailable } from '@slopify/execution';
+import { runVibeLocal } from './vibeLocal.js';
 
 export interface LocalTaskExecutorOptions {
   executor?: SubprocessExecutor;
@@ -56,17 +57,26 @@ export class LocalTaskExecutor implements TaskExecutor {
     const reportPath = path.join(request.resultDirectory, 'report.md');
     const eventsPath = path.join(request.resultDirectory, 'commands.jsonl');
     await Promise.all([stdoutPath, stderrPath, eventsPath].map(p => writeFile(p, '', { mode: 0o600 })));
+    // Toute preuve que Slopify écrit est rédigée au fil de l'eau, avant l'écriture, pour tous les
+    // agents : les flux bruts, le journal de commandes et les preuves normalisées suivent une seule
+    // règle, et aucun agent ne garde ses octets d'origine.
+    const stdoutWriter = createEvidenceWriter(stdoutPath);
+    const stderrWriter = createEvidenceWriter(stderrPath);
+    const log = (stream: 'stdout' | 'stderr', chunk: string) =>
+      (stream === 'stdout' ? stdoutWriter : stderrWriter).write(chunk);
+    const logEvent = (event: Record<string, unknown>) =>
+      appendFileSync(eventsPath, JSON.stringify(redactSecrets(event)) + '\n');
     const logged: SubprocessExecutor = async subprocess => {
-      appendFileSync(eventsPath, JSON.stringify({ type: 'start', command: subprocess.command, args: subprocess.args, time: new Date().toISOString() }) + '\n');
+      logEvent({ type: 'start', command: subprocess.command, args: subprocess.args, time: new Date().toISOString() });
       const seen = { stdout: false, stderr: false };
       const result = await this.executor({ ...subprocess, onOutput: (stream, chunk) => {
         seen[stream] = true;
-        appendFileSync(stream === 'stdout' ? stdoutPath : stderrPath, chunk);
+        log(stream, chunk);
         subprocess.onOutput?.(stream, chunk);
       } });
-      if (!seen.stdout) appendFileSync(stdoutPath, result.stdout);
-      if (!seen.stderr) appendFileSync(stderrPath, result.stderr);
-      appendFileSync(eventsPath, JSON.stringify({ type: 'end', exitCode: result.exitCode, time: new Date().toISOString() }) + '\n');
+      if (!seen.stdout) stdoutWriter.write(result.stdout);
+      if (!seen.stderr) stderrWriter.write(result.stderr);
+      logEvent({ type: 'end', exitCode: result.exitCode, time: new Date().toISOString() });
       return result;
     };
     const diagnostics: TaskDiagnostic[] = [];
@@ -78,6 +88,17 @@ export class LocalTaskExecutor implements TaskExecutor {
     const clonePath = request.workspacePath;
     const contextPath = path.join(request.resultDirectory, 'context');
     let attemptIdentity: LocalProcessIdentity | undefined;
+    // Un agent sans runtime local échoue ici, avant tout clone et avant tout agent :
+    // il n'hérite jamais silencieusement du chemin d'un autre agent.
+    if (!localRuntime(request.agent)) {
+      const diagnostic = agentRuntimeUnavailable(request.agent);
+      diagnostics.push(diagnostic);
+      stderrWriter.write(diagnostic.message + '\n');
+      stderrWriter.close();
+      stdoutWriter.close();
+      await writeFile(reportPath, 'Execution failed: ' + diagnostic.message, { mode: 0o600 });
+      return { exitCode: 1, stdoutPath, stderrPath, reportPath, diagnostics };
+    }
     try {
       const head = (await this.requireGit(clonePath, ['rev-parse', 'HEAD'], request.signal)).trim();
       if (head !== request.taskBaseCommit) throw new Error(`Clone baseline mismatch: expected ${request.taskBaseCommit}, got ${head}.`);
@@ -94,9 +115,9 @@ export class LocalTaskExecutor implements TaskExecutor {
         'Task baseline: ' + request.taskBaseCommit + '; run baseline: ' + request.runBaseCommit + '.',
         'Execution is local on the host machine; no Docker sandbox is used for this attempt.',
         'Use the official implement skill and its referenced resources. The ticket prompt is unchanged.',
-        'TDD interfaces in the ticket are approved. Follow one red/green behavior at a time, targeted validation, full suite, then commit. Independent per-ticket Standards/Spec reviews are not required; the batch performs one final combined review of the integration branch.',
+        'TDD interfaces in the ticket are approved. Follow one red/green behavior at a time, targeted validation, full suite, then commit. Independent per-ticket Standards/Spec reviews are not required; the host runs one combined code review on the integration branch when it closes the batch.',
         'Read all applicable AGENTS.md and repository standards before implementation.',
-        'Actual live raw execution traces: ' + stdoutPath + ' and ' + stderrPath + '. Observed harness commands: ' + eventsPath + '. Keep them intact as evidence for the final combined review.',
+        'Actual live raw execution traces: ' + stdoutPath + ' and ' + stderrPath + '. Observed harness commands: ' + eventsPath + '. Keep them intact as evidence for the host closing review.',
         'Uncommitted user changes are excluded from this private checkout.',
         'End your final assistant message with exactly one standalone line: SLOPIFY_RESULT={"status":"succeeded"} or SLOPIFY_RESULT={"status":"failed","reason":"concrete remaining blocker"}.',
         'Report failed if final required validations fail or work is incomplete. Expected intermediate TDD red tests are not final failures. A process exit code of zero does not establish task success. Missing or invalid verdicts fail the task. Never put this marker in reviewer reports or intermediate messages.',
@@ -106,7 +127,7 @@ export class LocalTaskExecutor implements TaskExecutor {
       let streamed = { stdout: false, stderr: false };
       const stream = (target: 'stdout' | 'stderr', chunk: string) => {
         streamed[target] = true;
-        appendFileSync(target === 'stdout' ? stdoutPath : stderrPath, chunk);
+        log(target, chunk);
       };
       const onProcessSpawn = async (identity: LocalProcessIdentity) => {
         attemptIdentity = identity;
@@ -144,9 +165,13 @@ export class LocalTaskExecutor implements TaskExecutor {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       diagnostics.push({ code: request.signal?.aborted ? 'interrupted' : 'execution_failed', message });
-      appendFileSync(stderrPath, message + '\n');
+      stderrWriter.write(message + '\n');
       await writeFile(reportPath, 'Execution failed: ' + message, { mode: 0o600 });
       return { exitCode: 1, checkpoint, stdoutPath, stderrPath, reportPath, resource, diagnostics, ...(attemptIdentity ? { processIdentity: attemptIdentity } : {}) };
+    } finally {
+      // Les flux en attente sont vidés ici : la dernière ligne incomplète entre dans la preuve.
+      stdoutWriter.close();
+      stderrWriter.close();
     }
   }
 
@@ -158,19 +183,19 @@ export class LocalTaskExecutor implements TaskExecutor {
     const result = await this.executor({ command: 'git', args: ['-C', resource.worktreePath, 'rev-parse', '--git-dir'], cwd: resource.diagnosticsDirectory ?? process.cwd(), stdin: 'ignore' });
     if (result.exitCode !== 0) return;
     await this.executor({ command: 'rm', args: ['-rf', resource.worktreePath], cwd: resource.diagnosticsDirectory ?? process.cwd(), stdin: 'ignore' });
-    if (resource.diagnosticsDirectory) appendFileSync(path.join(resource.diagnosticsDirectory, 'commands.jsonl'), JSON.stringify({ type: 'cleanup', args: ['rm', '-rf', resource.worktreePath] }) + '\n');
+    if (resource.diagnosticsDirectory) appendFileSync(path.join(resource.diagnosticsDirectory, 'commands.jsonl'), JSON.stringify(redactSecrets({ type: 'cleanup', args: ['rm', '-rf', resource.worktreePath] })) + '\n');
   }
 }
 
-function record(value: unknown): Record<string, unknown> | undefined {
+function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 }
 
 function assistantText(value: unknown): string {
-  const message = record(value);
+  const message = asRecord(value);
   if (message?.role !== 'assistant' || !Array.isArray(message.content)) return '';
   return message.content.map(value => {
-    const item = record(value);
+    const item = asRecord(value);
     return item?.type === 'text' && typeof item.text === 'string' ? item.text : '';
   }).filter(Boolean).join('\n');
 }
@@ -251,10 +276,10 @@ async function finishAttemptGroup(pid: number): Promise<boolean> {
 }
 
 /**
- * Every Pi/Codex process starts as leader of its own POSIX group. Ctrl-C/abort
+ * Every Pi/Codex/Vibe process starts as leader of its own POSIX group. Ctrl-C/abort
  * stops the group, not only the direct agent. Other attempts stay isolated.
  */
-async function spawnLocalAgent(request: LocalAgentRunRequest, command: string, args: string[]): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+export async function spawnLocalAgent(request: LocalAgentRunRequest, command: string, args: string[]): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   if (request.signal?.aborted) return { exitCode: 1, stdout: '', stderr: 'Attempt interrupted before agent start.' };
   const startedAtIso = new Date().toISOString();
   const isolated = process.platform !== 'win32';
@@ -324,14 +349,14 @@ async function runPiLocal(request: LocalAgentRunRequest): Promise<LocalAgentRunR
   let finalParentMessage = '';
   for (const line of run.stdout.split(/\r?\n/)) {
     let event: Record<string, unknown> | undefined;
-    try { event = record(JSON.parse(line)); } catch { continue; }
+    try { event = asRecord(JSON.parse(line)); } catch { continue; }
     if (!event) continue;
     const completedMessages = event.type === 'message_end' ? [event.message]
       : event.type === 'agent_end' && Array.isArray(event.messages) ? event.messages : [];
     for (const value of completedMessages) {
       const text = assistantText(value);
       if (text) { reports.push(text); finalParentMessage = text; }
-      const message = record(value);
+      const message = asRecord(value);
       if (message?.stopReason === 'error' || message?.stopReason === 'aborted' || message?.errorMessage) {
         diagnostics.push({ code: 'pi_provider_error', message: String(message.errorMessage || message.stopReason) });
         reports.push(`Observed Pi provider error: ${String(message.errorMessage || message.stopReason)}`);
@@ -339,11 +364,11 @@ async function runPiLocal(request: LocalAgentRunRequest): Promise<LocalAgentRunR
     }
     if (event.type !== 'tool_execution_end' || event.toolName !== 'subagent') continue;
     if (event.isError === true) diagnostics.push({ code: 'pi_subagent_error', message: 'Pi subagent tool failed.' });
-    const toolResult = record(event.result);
-    const details = record(toolResult?.details);
+    const toolResult = asRecord(event.result);
+    const details = asRecord(toolResult?.details);
     const children = Array.isArray(details?.results) ? details.results : [];
     for (const value of children) {
-      const child = record(value);
+      const child = asRecord(value);
       if (!child) continue;
       const name = typeof child.agent === 'string' ? child.agent : 'unknown';
       const error = child.errorMessage || child.stderr || child.stopReason || 'unknown child failure';
@@ -359,24 +384,48 @@ async function runPiLocal(request: LocalAgentRunRequest): Promise<LocalAgentRunR
   return { exitCode: run.exitCode, report: reports.join('\n\n') || run.stdout || run.stderr, diagnostics };
 }
 
+/** Invocation locale d'un agent ; absente tant qu'aucun runtime n'existe pour cet agent. */
+type LocalAgentRuntime = (request: LocalAgentRunRequest) => Promise<LocalAgentRunResult>;
+
+/**
+ * Dispatch explicite du runtime local : chaque agent déclaré a son chemin, et l'exhaustivité est
+ * vérifiée à la compilation. Un agent inconnu — un état durable plus ancien que ce binaire — reste
+ * diagnostiqué au lieu d'hériter silencieusement du chemin d'un autre agent.
+ */
+const LOCAL_RUNTIMES: Record<TaskAgent, LocalAgentRuntime> = {
+  pi: runPiLocal,
+  codex: runCodexLocal,
+  vibe: runVibeLocal,
+};
+
+function localRuntime(agent: TaskAgent): LocalAgentRuntime | undefined {
+  return Object.hasOwn(LOCAL_RUNTIMES, agent) ? LOCAL_RUNTIMES[agent] : undefined;
+}
+
 function createLocalAgentRunner(): LocalAgentRunner {
   return async request => {
-    if (request.agent === 'pi') return runPiLocal(request);
-    const harness = await readFile(path.join(request.contextPath, 'harness.txt'), 'utf8');
-    const codexArgs = ['exec', '--dangerously-bypass-approvals-and-sandbox', '--json'];
-    if (request.model) codexArgs.push('--model', request.model);
-    if (request.effort) codexArgs.push('-c', `model_reasoning_effort=${request.effort}`);
-    codexArgs.push('-c', `developer_instructions=${JSON.stringify(harness)}`, request.prompt);
-    const run = await spawnLocalAgent(request, 'codex', codexArgs);
-    const diagnostics: TaskDiagnostic[] = [];
-    const reports: string[] = [];
-    for (const line of run.stdout.split(/\r?\n/)) {
-      try { const event = JSON.parse(line) as { type?: string; message?: string; error?: { message?: string }; item?: { type?: string; text?: string } };
-        if (event.type === 'error' || event.type === 'turn.failed') diagnostics.push({ code: 'codex_error', message: event.message ?? event.error?.message ?? line });
-        if (event.type === 'item.completed' && event.item?.type === 'agent_message') reports.push(event.item.text!);
-      } catch { /* Non-JSON startup messages remain in the raw log. */ }
-    }
-    diagnostics.push(...agentOutcomeDiagnostics(reports.at(-1) ?? ''));
-    return { exitCode: run.exitCode, report: reports.join('\n\n') || run.stdout || run.stderr, diagnostics };
+    const runtime = localRuntime(request.agent);
+    if (!runtime) return { exitCode: 1, report: 'Execution failed: ' + agentRuntimeUnavailable(request.agent).message,
+      diagnostics: [agentRuntimeUnavailable(request.agent)] };
+    return runtime(request);
   };
+}
+
+async function runCodexLocal(request: LocalAgentRunRequest): Promise<LocalAgentRunResult> {
+  const harness = await readFile(path.join(request.contextPath, 'harness.txt'), 'utf8');
+  const codexArgs = ['exec', '--dangerously-bypass-approvals-and-sandbox', '--json'];
+  if (request.model) codexArgs.push('--model', request.model);
+  if (request.effort) codexArgs.push('-c', `model_reasoning_effort=${request.effort}`);
+  codexArgs.push('-c', `developer_instructions=${JSON.stringify(harness)}`, request.prompt);
+  const run = await spawnLocalAgent(request, 'codex', codexArgs);
+  const diagnostics: TaskDiagnostic[] = [];
+  const reports: string[] = [];
+  for (const line of run.stdout.split(/\r?\n/)) {
+    try { const event = JSON.parse(line) as { type?: string; message?: string; error?: { message?: string }; item?: { type?: string; text?: string } };
+      if (event.type === 'error' || event.type === 'turn.failed') diagnostics.push({ code: 'codex_error', message: event.message ?? event.error?.message ?? line });
+      if (event.type === 'item.completed' && event.item?.type === 'agent_message') reports.push(event.item.text!);
+    } catch { /* Non-JSON startup messages remain in the raw log. */ }
+  }
+  diagnostics.push(...agentOutcomeDiagnostics(reports.at(-1) ?? ''));
+  return { exitCode: run.exitCode, report: reports.join('\n\n') || run.stdout || run.stderr, diagnostics };
 }

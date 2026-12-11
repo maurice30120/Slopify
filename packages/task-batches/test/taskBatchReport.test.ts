@@ -43,6 +43,55 @@ test('host report distinguishes execution, integration, readiness and actual dep
   assert.deepEqual(snapshot, original, 'reporting never changes durable state');
 });
 
+test('status and report name the runtime of every task, without inventing a model', () => {
+  const vibe = task('vibe-work', 'pending'); vibe.agent = 'vibe';
+  const codex = task('codex-work', 'succeeded');
+  const snapshot = state([vibe, codex]);
+  const report = taskBatchReport(snapshot);
+  assert.deepEqual(report.tasks.map(({ id, agent }) => ({ id, agent })),
+    [{ id: 'vibe-work', agent: 'vibe' }, { id: 'codex-work', agent: 'codex' }]);
+  assert.equal(report.tasks[0].model, undefined, 'the runtime is named, not a model');
+  const text = formatTaskBatchReport(snapshot);
+  for (const part of ['vibe-work: pending (runtime vibe)', 'codex-work: succeeded (runtime codex)']) {
+    assert.ok(text.split('\n').includes(part), part);
+  }
+});
+
+test('status and report name the model each task used beside its runtime, in text and JSON', () => {
+  const pi = task('pi-part', 'succeeded'); pi.agent = 'pi';
+  const codex = task('codex-part', 'succeeded'); codex.model = 'gpt-6-luna'; codex.effort = 'medium';
+  const vibe = task('vibe-part', 'succeeded'); vibe.agent = 'vibe'; vibe.model = 'mistral-large-4-0'; vibe.effort = 'high';
+  vibe.attempts.push({ attemptId: 'attempt', taskBaseCommit: 'base', status: 'succeeded', exitCode: 0,
+    agentSelection: { model: 'mistral-large-4-0', reasoningEffort: 'high', source: 'export' } });
+  // La session a réellement servi un autre alias que celui déclaré : les deux sont nommés.
+  const swapped = task('vibe-swapped', 'succeeded'); swapped.agent = 'vibe'; swapped.model = 'mistral-medium-3.5';
+  swapped.attempts.push({ attemptId: 'attempt', taskBaseCommit: 'base', status: 'succeeded', exitCode: 0,
+    agentSelection: { model: 'mistral-large-4-0', source: 'export' } });
+  // Aucune preuve n'a nommé de modèle : l'alias demandé n'est jamais imprimé comme observé.
+  const requested = task('vibe-requested', 'succeeded'); requested.agent = 'vibe'; requested.model = 'mistral-medium-3.6';
+  requested.attempts.push({ attemptId: 'attempt', taskBaseCommit: 'base', status: 'succeeded', exitCode: 0,
+    agentSelection: { requestedModel: 'mistral-medium-3.6' } });
+  const snapshot = state([pi, codex, vibe, swapped, requested]);
+  const report = taskBatchReport(snapshot);
+  assert.deepEqual(report.tasks.map(task => task.selection), [
+    { runtime: 'pi' },
+    { runtime: 'codex', model: 'gpt-6-luna', effort: 'medium' },
+    { runtime: 'vibe', model: 'mistral-large-4-0', effort: 'high', reasoningEffort: 'high', source: 'export' },
+    { runtime: 'vibe', model: 'mistral-large-4-0', declaredModel: 'mistral-medium-3.5', source: 'export' },
+    { runtime: 'vibe', requestedModel: 'mistral-medium-3.6' },
+  ]);
+  const text = formatTaskBatchReport(snapshot);
+  const lines = text.split('\n');
+  for (const line of ['pi-part: succeeded (runtime pi)', 'codex-part: succeeded (runtime codex, model gpt-6-luna, effort medium)',
+    'vibe-part: succeeded (runtime vibe, model mistral-large-4-0, effort high)',
+    'vibe-requested: succeeded (runtime vibe, model mistral-medium-3.6 (as requested))',
+    'vibe-swapped: succeeded (runtime vibe, model mistral-large-4-0 (declared mistral-medium-3.5))']) {
+    assert.ok(lines.some(candidate => candidate.startsWith(line)), line);
+  }
+  // Le modèle ne double pas la ligne de sélection : elle ne garde que le niveau et sa provenance.
+  assert.ok(lines.includes('  Agent selection: reasoning high (observed in the export)'));
+});
+
 test('manual conflict status gives the resolution workspace and the precise validation command', () => {
   const snapshot = state([task('conflict', 'conflicted')]); snapshot.status = 'conflicted';
   snapshot.conflict = { taskId: 'conflict', attemptId: 'attempt', taskBaseCommit: 'base', currentCommit: 'current', incomingCommit: 'incoming', files: ['src/a.ts'], output: 'conflict' };
@@ -318,20 +367,19 @@ test('wall clock stays a diagnostic, labelled as time since batch creation, besi
 });
 
 
-test('manifest accounting keeps every manifest task and the final review counted', () => {
+test('manifest accounting counts the declared tasks only, without any final review', () => {
   const first = task('first', 'succeeded');
   const second = task('second', 'failed');
-  const review = { ...task('final-review', 'pending', ['first', 'second']), source: 'final-review' };
-  const snapshot = state([first, second, review]);
+  const snapshot = state([first, second]);
   const report = taskBatchReport(snapshot);
-  assert.deepEqual(report.reliability.manifest, { batchTasks: 2, finalReview: 1, total: 3, counted: 3 });
+  assert.deepEqual(report.reliability.manifest, { tasks: 2, counted: 2 });
   assert.ok(formatTaskBatchReport(snapshot).includes(
-    'Manifest: 2 manifest tasks + 1 final review = 3 tasks, 3 accounted; coverage is never hidden to look faster'),
+    'Manifest: 2 tasks, 2 accounted; coverage is never hidden to look faster'),
     'the manifest accounting line is rendered');
-  const missing = state([first, second, { ...review, source: 'other' }]);
-  const uncounted = taskBatchReport(missing);
-  assert.equal(uncounted.reliability.manifest.counted, uncounted.reliability.manifest.total,
-    'every task status is counted even without a final review');
+  assert.ok(!formatTaskBatchReport(snapshot).includes('final review'), 'the host report names no final review');
+  const uncounted = taskBatchReport(state([first]));
+  assert.equal(uncounted.reliability.manifest.counted, uncounted.reliability.manifest.tasks,
+    'every task status is counted');
 });
 
 test('the report consolidates every attempt retained for inspection', () => {
