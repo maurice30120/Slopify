@@ -56,7 +56,9 @@ export const taskBatchHelp = [
   'Batch paths are relative to the calling directory; specFile is relative to the batch file.',
   'Optional inputFiles are repository-relative files; each must be committed at the selected run base.',
   'Batch defaults: {"agent":"codex","model":"gpt-6-luna","effort":"medium"}; each task may override agent, model and effort.',
+  'Effort applies to Codex and Vibe tasks. A Vibe task maps it to its reasoning level, fixed when the session opens: a correction cycle resumes that session and cannot change the level.',
   'Model and effort apply to Codex tasks. Pi keeps its configured model and rejects task-level model/effort overrides.',
+  'Run budgets (turns, tokens, priceUsd, durationSeconds) are declared once in .slopify/runtime.yaml, frozen with the run and applied to every Vibe invocation; the run state echoes the caps that applied.',
 ].join('\n');
 
 

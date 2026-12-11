@@ -1,6 +1,7 @@
 import * as path from 'node:path';
 import type { TaskBatchSnapshot, TaskBatchDiagnostic, BatchTaskState } from './taskBatch.js';
 import type { ActivitySignal } from '@slopify/activity';
+import type { TaskRunBudgets } from '@slopify/execution';
 import type { TaskWorkerPoolConfig, TaskWorkerState, TaskWorkerStatus } from '@slopify/execution-sandbox';
 
 /** Durable task status tally; every manifest task is counted exactly once. */
@@ -258,6 +259,20 @@ function formatValidationCommands(validationCommands: string[] | undefined): str
     ...validationCommands.map(command => `  ${command}`)];
 }
 
+/**
+ * Les plafonds effectivement appliqués, tels qu'ils ont été figés à la création du run : un
+ * opérateur doit pouvoir lire la borne qui a arrêté une invocation sans ouvrir la configuration.
+ */
+function formatRunBudgets(budgets: TaskRunBudgets | undefined): string[] {
+  if (!budgets) return [];
+  return ['Run budgets (declared once in .slopify/runtime.yaml, frozen with the run, applied to every Vibe invocation):',
+    ...(budgets.turns === undefined ? [] : [`  turns: ${budgets.turns}`]),
+    ...(budgets.tokens === undefined ? [] : [`  tokens: ${budgets.tokens}`]),
+    ...(budgets.priceUsd === undefined ? [] : [`  price: ${budgets.priceUsd} USD`]),
+    ...(budgets.durationSeconds === undefined ? [] : [`  duration: ${budgets.durationSeconds} s`]),
+  ];
+}
+
 /** One rendered reliability line; plural forms stay readable for 0, 1 and many. */
 /** Occupancy line of the reliability summary; the per-worker lifecycle lives in the Workers section. */
 function formatWorkerOccupancy(reliability: BatchReliabilityView): string[] {
@@ -496,6 +511,15 @@ function taskDetails(task: BatchTaskState): string[] {
   if (attempt?.resource) lines.push(`  Sandbox: ${attempt.resource.sandboxName} (${attempt.resourceState ?? 'unknown'})`);
   if (attempt?.resource?.workerId) lines.push(`  Worker: ${attempt.resource.workerId}`);
   if (attempt?.resource?.worktreePath) lines.push(`  Worktree: ${attempt.resource.worktreePath}`);
+  // La sélection effective complète le modèle et l'effort déclarés : c'est elle qui a servi.
+  const selection = attempt?.agentSelection;
+  if (selection) {
+    const facts = [selection.model, selection.reasoningEffort ? `reasoning ${selection.reasoningEffort}` : undefined]
+      .filter(Boolean).join(', ');
+    const origin = selection.source === 'export' ? ' (observed in the export)'
+      : selection.source === 'requested' ? ' (as requested)' : '';
+    lines.push(`  Agent selection: ${facts}${origin}`);
+  }
   return lines;
 }
 
@@ -520,6 +544,7 @@ export function formatTaskBatchReport(snapshot: TaskBatchSnapshot, storePath?: s
     `Manifest: ${report.reliability.manifest.tasks} task${plural(report.reliability.manifest.tasks, '', 's')}, `
       + `${report.reliability.manifest.counted} accounted; coverage is never hidden to look faster`,
     ...formatValidationCommands(snapshot.validationCommands),
+    ...formatRunBudgets(snapshot.budgets),
     `Integration branch: ${snapshot.integrationBranch}`,
     `Integration commit: ${snapshot.integrationCommit ?? snapshot.runBaseCommit}`,
     ...formatActivitySignalWindow(activitySignals ?? []),

@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { chmod, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import * as path from 'node:path';
-import { agentOutcomeDiagnostics } from '@slopify/execution';
-import type { TaskAgentAdapter, TaskAgentContext, TaskDiagnostic } from '@slopify/execution';
+import { AGENT_SELECTION_EVIDENCE, agentOutcomeDiagnostics } from '@slopify/execution';
+import type { TaskAgentAdapter, TaskAgentContext, TaskDiagnostic, TaskEffort, TaskRunBudgets } from '@slopify/execution';
 
 /** Image déclarative du worker Vibe ; `workers.image` de `.slopify/runtime.yaml` la remplace. */
 export const VIBE_IMAGE = 'docker.io/sbx/vibe-image:latest';
@@ -27,6 +27,20 @@ const STAGED_FILES = ['implementer-system-prompt.md', 'reviewer-system-prompt.md
   VIBE_CONFIG_FILE, ...REVIEW_AXES.map(axis => `agents/${axis}.toml`)];
 /** Preuve normalisée des revues de la tentative, à côté de l'export brut de chaque phase. */
 const REVIEW_EVIDENCE = 'vibe-review-results.json';
+/**
+ * Effort Slopify traduit dans l'échelle de raisonnement de Vibe 3.2.3, qui n'offre que
+ * `off|low|medium|high|xhigh|max` : `none` est exactement `off`, et `minimal` n'a pas d'analogue,
+ * donc il se replie sur `low`, le plus proche niveau standard — le passer tel quel serait envoyé
+ * au fournisseur, qui le refuserait ou l'ignorerait silencieusement.
+ */
+const VIBE_THINKING_LEVELS: Record<TaskEffort, string> = {
+  none: 'off', minimal: 'low', low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max',
+};
+/** Issue d'un run Vibe arrêté sans finir : chacune garde son propre diagnostic, jamais un succès. */
+const VIBE_OUTCOME_CODES: Record<string, string> = {
+  turn_limit: 'vibe_turn_limit', token_limit: 'vibe_token_limit', price_limit: 'vibe_price_limit',
+  deadline: 'vibe_deadline', terminated: 'vibe_cancelled',
+};
 
 /** Résultat d'une phase : la forme rendue par l'adaptateur, réutilisée par la boucle. */
 interface PhaseResult {
@@ -159,7 +173,11 @@ async function implement(context: TaskAgentContext, configPath: string, sessionI
   const args = ['exec', '-w', context.containerWorkspacePath, context.sandboxName, 'vibe',
     '--prompt-file', promptFile, '--system-prompt-file', `${CONTAINER_CONFIG}/implementer-system-prompt.md`,
     '--output', 'streaming', '--output-dir', `${CONTAINER_OUTPUT}/${name}`, '--workdir', context.containerWorkspacePath,
-    ...(rejection === undefined ? ['--session-id', sessionId] : ['--resume', sessionId]), '--auto-approve', '--trust'];
+    // `--thinking` n'est appliqué qu'à une session neuve : une correction reprend la conversation
+    // ouverte au niveau de la tâche, et l'effort reste donc figé pour toute la tentative.
+    ...thinkingArgs(context, rejection === undefined),
+    ...(rejection === undefined ? ['--session-id', sessionId] : ['--resume', sessionId]), ...budgetArgs(context.budgets),
+    '--auto-approve', '--trust'];
   const collected = await invoke(context, name, args);
   if (collected.diagnostics.length) return collected;
   const observed = await exported(context, name);
@@ -168,6 +186,9 @@ async function implement(context: TaskAgentContext, configPath: string, sessionI
       `Vibe wrote no readable export.json in ${observed.exportPath}, so the attempt has no durable session identity.`,
       collected.report, observed.exportPath);
   }
+  // La sélection effective est relevée sur la session qui ouvre la conversation : c'est elle que
+  // les corrections reprennent, et `--thinking` ne peut plus la changer ensuite.
+  if (phase === 1) await recordSelection(context, name);
   if (observed.sessionId !== sessionId) {
     return phaseFailure('vibe_session_mismatch',
       `Vibe ran session ${observed.sessionId} while the attempt started ${sessionId}; the durable identity is contradicted.`,
@@ -192,7 +213,8 @@ async function review(context: TaskAgentContext, implementerSessionId: string, c
   const args = ['exec', '-w', context.containerWorkspacePath, context.sandboxName, 'vibe',
     '--prompt-file', `${CONTAINER_CONFIG}/review.txt`, '--system-prompt-file', `${CONTAINER_CONFIG}/reviewer-system-prompt.md`,
     '--output', 'streaming', '--output-dir', `${CONTAINER_OUTPUT}/${name}`, '--workdir', context.containerWorkspacePath,
-    '--auto-approve', '--trust'];
+    // Une revue ouvre une session neuve à chaque cycle : le niveau de la tâche s'y applique.
+    ...thinkingArgs(context, true), ...budgetArgs(context.budgets), '--auto-approve', '--trust'];
   const collected = await invoke(context, name, args);
   if (collected.diagnostics.length) return { result: collected, cycle: unknownCycle(cycle) };
   const observed = await exported(context, name);
@@ -254,15 +276,59 @@ async function invoke(context: TaskAgentContext, name: string, args: string[]): 
   if (collected.exitCode === 0) await restrict(path.join(context.resultDirectory, 'vibe-output', name));
   const message = lastAssistantMessage(run.stdout);
   if (run.exitCode !== 0) {
-    return { ...failure('vibe_invocation_failed',
-      `Vibe exited with code ${run.exitCode}: ${lastLine(run.stderr) || 'no failure was written to stderr.'}`, run.exitCode),
-    message, stream: run.stdout };
+    // L'export nomme la cause de l'arrêt : chaque plafond et l'annulation gardent leur propre
+    // diagnostic plutôt que de se fondre dans un échec ordinaire, et aucun n'est un succès.
+    const observed = await exported(context, name);
+    const outcome = typeof observed.export?.outcome === 'string' ? observed.export.outcome : undefined;
+    const limited = outcome === undefined ? undefined : VIBE_OUTCOME_CODES[outcome];
+    const observedFailure = `Vibe exited with code ${run.exitCode}: ${lastLine(run.stderr) || 'no failure was written to stderr.'}`
+      + (outcome && outcome !== 'finished' ? ` (exported outcome ${outcome})` : '');
+    const stopped = limited === undefined ? observedFailure
+      : `Vibe ended the run with outcome ${outcome} (exit code ${run.exitCode}) instead of finishing: the work is `
+        + 'unfinished and the export records the stopped run.';
+    return { exitCode: run.exitCode, report: [message, stopped, `Evidence: ${observed.exportPath}`].filter(Boolean).join('\n\n'),
+      diagnostics: [{ code: limited ?? 'vibe_invocation_failed', message: stopped }], message, stream: run.stdout };
   }
   if (collected.exitCode !== 0) {
     return { ...failure('vibe_invocation_failed',
       `Cannot collect the Vibe export and session journal: ${collected.stderr || collected.stdout}`), message, stream: run.stdout };
   }
   return { exitCode: 0, report: message, diagnostics: [], message, stream: run.stdout };
+}
+
+/**
+ * Publie la sélection effective de la tentative, relevée dans les exports de la phase : le modèle
+ * et le niveau de raisonnement que la session a réellement enregistrés. Le niveau est *lu*, jamais
+ * re-déduit de l'effort (la traduction n'est pas injective), et une valeur que l'export ne prouve
+ * pas est nommée comme demandée plutôt que présentée comme observée.
+ */
+async function recordSelection(context: TaskAgentContext, name: string): Promise<void> {
+  const directory = path.join(context.resultDirectory, 'vibe-output', name);
+  const summary = record(await json(path.join(directory, 'session', 'listing-summary.json')));
+  const metadata = record(summary?.metadata);
+  const config = record(record(await json(path.join(directory, 'export.json')))?.config);
+  const model = text(metadata?.active_model) ?? text(config?.active_model);
+  const observed = text(metadata?.reasoning_effort);
+  const requested = context.effort ? VIBE_THINKING_LEVELS[context.effort] : undefined;
+  const reasoningEffort = observed ?? requested;
+  if (model === undefined && reasoningEffort === undefined) return;
+  const selection = { ...(model === undefined ? {} : { model }),
+    ...(reasoningEffort === undefined ? {} : { reasoningEffort }), source: observed === undefined ? 'requested' : 'export' };
+  await writeFile(path.join(context.resultDirectory, AGENT_SELECTION_EVIDENCE), JSON.stringify(selection, null, 2), { mode: 0o600 });
+}
+
+/** Contenu JSON d'un fichier de preuve, ou `undefined` quand il est absent ou illisible. */
+async function json(file: string): Promise<unknown> {
+  try {
+    return JSON.parse(await readFile(file, 'utf8'));
+  } catch {
+    return undefined;
+  }
+}
+
+/** Chaîne non vide d'une valeur de preuve ; toute autre forme est ignorée. */
+function text(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() ? value : undefined;
 }
 
 /** Export d'une phase, tel qu'il a été copié sous la tentative : absent s'il est illisible. */
@@ -338,6 +404,29 @@ function probeScript(context: TaskAgentContext): string {
     `test -s ${shellQuote(`${CONTAINER_CONFIG}/prompt.txt`)}`,
     `test -s ${shellQuote(`${CONTAINER_CONFIG}/${VIBE_CONFIG_FILE}`)}`,
   ].join('\n');
+}
+
+/**
+ * Niveau de raisonnement demandé par la tâche, traduit dans l'échelle de Vibe. Une tâche sans
+ * effort explicite n'en reçoit aucun : Vibe garde le niveau configuré du modèle, comme avant #211.
+ */
+function thinkingArgs(context: TaskAgentContext, freshSession: boolean): string[] {
+  if (!context.effort || !freshSession) return [];
+  return ['--thinking', VIBE_THINKING_LEVELS[context.effort]];
+}
+
+/**
+ * Les quatre plafonds du run, passés à chaque invocation : un cycle de correction est un nouveau
+ * run pour Vibe et reçoit donc son propre budget, comme la première phase et comme la revue.
+ */
+function budgetArgs(budgets: TaskRunBudgets | undefined): string[] {
+  if (!budgets) return [];
+  return [
+    ...(budgets.turns === undefined ? [] : ['--max-turns', String(budgets.turns)]),
+    ...(budgets.tokens === undefined ? [] : ['--max-tokens', String(budgets.tokens)]),
+    ...(budgets.priceUsd === undefined ? [] : ['--max-price', String(budgets.priceUsd)]),
+    ...(budgets.durationSeconds === undefined ? [] : ['--time-limit', String(budgets.durationSeconds)]),
+  ];
 }
 
 /** Section propre à Vibe ajoutée au prompt socle du lot, qui reste écrit par l'exécuteur. */

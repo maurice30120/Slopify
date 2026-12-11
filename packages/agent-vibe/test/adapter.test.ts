@@ -4,7 +4,7 @@ import { cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promi
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import test from 'node:test';
-import type { SubprocessResult, TaskAgentContext } from '@slopify/execution';
+import type { SubprocessResult, TaskAgentContext, TaskEffort } from '@slopify/execution';
 import { createVibeTaskAdapter } from '../src/index.js';
 
 const ASSISTANT = (text: string) => JSON.stringify({ type: 'message', role: 'assistant', content: [{ type: 'text', text }], outcome: { type: 'committed' } });
@@ -35,6 +35,8 @@ interface FakeVibe {
   reviewSessionId?: string;
   /** Le diff publié pour les revieweurs. */
   patch?: string;
+  /** Effort déclaré par la tâche, que l'adaptateur traduit en niveau de raisonnement. */
+  effort?: TaskEffort;
 }
 
 /** Faux `sbx` minimal : la sonde, la copie entrante, les deux phases headless et la copie sortante. */
@@ -119,6 +121,7 @@ async function fixture(t: { after(fn: () => Promise<void>): void }, options: Fak
   };
   const context: TaskAgentContext = {
     runId: 'run', taskId: 'vibe-work', attemptId: 'attempt', agent: 'vibe',
+    ...(options.effort ? { effort: options.effort } : {}),
     workspacePath: path.join(root, 'workspace'), specFile: path.join(root, 'spec.md'), prompt,
     taskBaseCommit: 'base', runBaseCommit: 'base', resultDirectory,
     sandboxName: 'slopify-sandbox', containerWorkspacePath: path.join(root, 'workspace'),
@@ -161,7 +164,7 @@ test('the Vibe headless invocation is one phase, non-interactive and session-ide
   assert.ok(invocation.includes('--trust'));
   assert.ok(!invocation.includes('--append-system-prompt'), 'the CLI has no append flag; the role prompt replaces the product prompt');
   assert.ok(!invocation.includes('--model'), 'model selection belongs to #214');
-  assert.ok(!invocation.includes('--thinking'), 'effort belongs to #211');
+  assert.ok(!invocation.includes('--thinking'), 'a task without an explicit effort invents no level');
   const sessionId = invocation[invocation.indexOf('--session-id') + 1];
   assert.match(sessionId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/, 'a generated v4 identity, not a resume');
   assert.equal(f.invocations.length, 2, 'one implementer phase, then one independent review');
@@ -326,3 +329,17 @@ test('the exported evidence is copied under the attempt with private permissions
   const copyOut = f.commands.find(args => args[0] === 'cp' && args[1].includes(':'));
   assert.deepEqual(copyOut?.slice(1), [`${f.context.sandboxName}:/tmp/slopify-vibe-output/implement`, output]);
 });
+
+// Vibe 3.2.3 n'annonce que off, low, medium, high, xhigh et max : `minimal` n'y existe pas, et
+// un mot inconnu serait envoyé au fournisseur, qui le refuserait ou l'ignorerait.
+for (const [effort, thinking] of [['none', 'off'], ['minimal', 'low'], ['low', 'low'], ['medium', 'medium'],
+  ['high', 'high'], ['xhigh', 'xhigh'], ['max', 'max']] as const) {
+  test(`the ${effort} effort becomes the ${thinking} reasoning level of a new session`, async t => {
+    const f = await fixture(t, { effort });
+    await createVibeTaskAdapter().run(f.context);
+    assert.equal(f.invocations.length, 2, 'one implementer session, one reviewer session');
+    for (const invocation of f.invocations) {
+      assert.equal(invocation[invocation.indexOf('--thinking') + 1], thinking, `${effort} -> ${thinking}`);
+    }
+  });
+}
