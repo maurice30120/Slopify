@@ -149,7 +149,9 @@ async function fixture(t: { after(fn: () => Promise<void>): void }, options: Fak
       sandboxes.set(name, sandbox);
       return ok();
     }
-    if (a[0] === 'rm') { removed = true; return ok(); }
+    // La destruction du bac à sable rend une trace qui peut citer une ressource : elle est écrite
+    // dans le journal de commandes, donc rédigée comme le reste des preuves de la tentative.
+    if (a[0] === 'rm') { removed = true; return { exitCode: 0, stdout: '', stderr: `rm: released the sandbox holding ${SENTINEL_KEY}\n` }; }
     if (a[0] === 'cp') {
       const source = a[1];
       if (source.includes(':')) {
@@ -459,3 +461,25 @@ test('an invalid reviewer verdict is never a success and consumes no cycle', asy
   assert.ok(state.tasks[0].attempts[0].diagnostics?.some(diagnostic => diagnostic.code === 'agent_outcome_invalid'));
   assert.equal(f.launched.length, 2, 'no correction is opened on an unreadable verdict');
 });
+
+test('a sandbox Vibe attempt redacts its raw streams and its command log before persisting them',
+  { timeout: 20000 }, async t => {
+    const f = await fixture(t, { stream: `${notice(`retried once with ${SENTINEL_KEY}`)}\n${succeeded}` });
+    const state = await f.service().run(f.batchFile);
+    assert.equal(state.status, 'succeeded');
+    const attempt = state.tasks[0].attempts[0];
+    const directory = path.dirname(attempt.stdoutPath!);
+    for (const file of await evidenceFiles(directory)) {
+      assert.ok(!(await readFile(file, 'utf8')).includes(SENTINEL_KEY), `no secret in evidence: ${file}`);
+    }
+    // Les flux bruts restent lisibles : la rédaction n'efface que la valeur du secret.
+    const stdout = await readFile(attempt.stdoutPath!, 'utf8');
+    assert.match(stdout, /vibe-work report/);
+    assert.match(stdout, /\[redacted\]/);
+    // La preuve de destruction du worker garde sa trace, sans la ressource qu'elle citait.
+    const worker = (await readFile(path.join(directory, 'worker-commands.jsonl'), 'utf8')).split('\n').filter(Boolean)
+      .map(line => JSON.parse(line));
+    const released = worker.find(event => event.type === 'end' && /released the sandbox/.test(event.stderr ?? ''));
+    assert.ok(released, 'the worker cleanup record stays in the workflow journal');
+    assert.match(released.stderr, /\[redacted\]/);
+  });

@@ -1,6 +1,6 @@
 import { appendFile, mkdir, readFile, writeFile } from 'node:fs/promises';
 import * as path from 'node:path';
-import { IMPLEMENTER_PROMPT, restrictEvidence, REVIEW_AXES, REVIEWER_PROMPT, runVibeAttempt, stoppedPhase, TASK_PROMPT, VIBE_CONFIG_FILE }
+import { IMPLEMENTER_PROMPT, redactEvidenceTree, restrictEvidence, REVIEW_AXES, REVIEWER_PROMPT, runVibeAttempt, stoppedPhase, TASK_PROMPT, VIBE_CONFIG_FILE }
   from '@slopify/agent-vibe';
 import type { PhaseOutcome, VibeAttemptEnvironment } from '@slopify/agent-vibe';
 import type { LocalAgentRunRequest, LocalAgentRunResult } from '@slopify/execution';
@@ -123,6 +123,9 @@ function localEnvironment(request: LocalAgentRunRequest): VibeAttemptEnvironment
         return { exitCode: 1, report: message, diagnostics: [{ code: 'vibe_invocation_failed', message }],
           message: '', stream: '' };
       }
+      // Les preuves brutes de la phase sont rédigées puis rendues privées avant d'être lues : la
+      // rédaction précède la persistance, elle n'est jamais reportée à la lecture.
+      await redactEvidenceTree(directory);
       await restrictEvidence(directory);
       const message = lastAssistantMessage(run.stdout);
       // Un arrêt sur plafond garde son propre diagnostic, lu dans l'export de la phase.
