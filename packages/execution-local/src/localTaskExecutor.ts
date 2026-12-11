@@ -12,6 +12,7 @@ export type { LocalProcessIdentity, LocalProcessLiveness } from './localProcessI
 
 
 import { agentOutcomeDiagnostics, agentRuntimeUnavailable } from '@slopify/execution';
+import { runVibeLocal } from './vibeLocal.js';
 
 export interface LocalTaskExecutorOptions {
   executor?: SubprocessExecutor;
@@ -260,10 +261,10 @@ async function finishAttemptGroup(pid: number): Promise<boolean> {
 }
 
 /**
- * Every Pi/Codex process starts as leader of its own POSIX group. Ctrl-C/abort
+ * Every Pi/Codex/Vibe process starts as leader of its own POSIX group. Ctrl-C/abort
  * stops the group, not only the direct agent. Other attempts stay isolated.
  */
-async function spawnLocalAgent(request: LocalAgentRunRequest, command: string, args: string[]): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+export async function spawnLocalAgent(request: LocalAgentRunRequest, command: string, args: string[]): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   if (request.signal?.aborted) return { exitCode: 1, stdout: '', stderr: 'Attempt interrupted before agent start.' };
   const startedAtIso = new Date().toISOString();
   const isolated = process.platform !== 'win32';
@@ -371,9 +372,19 @@ async function runPiLocal(request: LocalAgentRunRequest): Promise<LocalAgentRunR
 /** Invocation locale d'un agent ; absente tant qu'aucun runtime n'existe pour cet agent. */
 type LocalAgentRuntime = (request: LocalAgentRunRequest) => Promise<LocalAgentRunResult>;
 
-/** Dispatch explicite du runtime local : un agent sans implémentation n'a pas de chemin. */
+/**
+ * Dispatch explicite du runtime local : chaque agent déclaré a son chemin, et l'exhaustivité est
+ * vérifiée à la compilation. Un agent inconnu — un état durable plus ancien que ce binaire — reste
+ * diagnostiqué au lieu d'hériter silencieusement du chemin d'un autre agent.
+ */
+const LOCAL_RUNTIMES: Record<TaskAgent, LocalAgentRuntime> = {
+  pi: runPiLocal,
+  codex: runCodexLocal,
+  vibe: runVibeLocal,
+};
+
 function localRuntime(agent: TaskAgent): LocalAgentRuntime | undefined {
-  return agent === 'pi' ? runPiLocal : agent === 'codex' ? runCodexLocal : undefined;
+  return Object.hasOwn(LOCAL_RUNTIMES, agent) ? LOCAL_RUNTIMES[agent] : undefined;
 }
 
 function createLocalAgentRunner(): LocalAgentRunner {

@@ -4,9 +4,10 @@ import { mkdtemp, mkdir, writeFile, readFile, readdir, rm, stat } from 'node:fs/
 import * as path from 'node:path';
 import { tmpdir } from 'node:os';
 import test from 'node:test';
-import { type BatchTask, type TaskAgent } from '@slopify/task-batches';
+import { formatTaskBatchReport, type BatchTask, type TaskAgent } from '@slopify/task-batches';
 import { TaskBatchService } from './taskBatchTestService.js';
 import type { LocalAgentRunRequest } from '@slopify/execution-local';
+import { fakeVibeBinary, viewInvocations } from './fakeVibeBinary.js';
 
 function git(repo: string, ...args: string[]) { return execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' }).trim(); }
 
@@ -46,6 +47,86 @@ async function localFixture(t: { after(fn: () => Promise<void>): void }, tasks: 
 
 
 const task = (id: string, agent: TaskAgent, dependsOn: string[] = []): BatchTask => ({ id, agent, dependsOn, prompt: id, source: `${id}.md` });
+
+/** Service local sans runner injecté : le dispatch réel doit atteindre le binaire sur le PATH. */
+function local(f: { repo: string; root: string }): TaskBatchService {
+  return new TaskBatchService({ repositoryPath: f.repo, storePath: path.join(f.root, 'runs') });
+}
+
+/** Chemin comparable malgré le préfixe /private que macOS ajoute aux chemins temporaires. */
+function withoutPrivatePrefix(value: string): string {
+  return value.replace(/^\/private(?=\/)/, '');
+}
+
+/** Un processus existe-t-il encore ? */
+function isAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Laisse au système le temps de récolter un groupe arrêté avant de conclure. */
+async function settle(milliseconds = 1500): Promise<void> {
+  await new Promise(resolve => setTimeout(resolve, milliseconds));
+}
+
+/** Retire du PATH tout répertoire qui contient un binaire Vibe, pour simuler son absence. */
+async function withoutVibeOnPath<T>(run: () => Promise<T>): Promise<T> {
+  const previous = process.env.PATH;
+  const kept: string[] = [];
+  for (const entry of (previous ?? '').split(path.delimiter)) {
+    let hasVibe = false;
+    try {
+      hasVibe = (await readdir(entry)).includes('vibe');
+    } catch {
+      hasVibe = false;
+    }
+    if (!hasVibe) kept.push(entry);
+  }
+  process.env.PATH = kept.join(path.delimiter);
+  try {
+    return await run();
+  } finally {
+    process.env.PATH = previous;
+  }
+}
+
+/** Contenu de chaque fichier d'une arborescence, pour prouver qu'elle n'a pas bougé. */
+async function snapshot(directory: string): Promise<Record<string, string>> {
+  const files: Record<string, string> = {};
+  for (const entry of await readdir(directory, { recursive: true, withFileTypes: true })) {
+    if (entry.isDirectory()) continue;
+    const file = path.join(entry.parentPath, entry.name);
+    files[path.relative(directory, file)] = await readFile(file, 'utf8');
+  }
+  return files;
+}
+
+/** Exécute avec le home Vibe donné, puis restaure l'environnement du processus. */
+async function withVibeHome<T>(home: string, run: () => Promise<T>): Promise<T> {
+  const previous = process.env.VIBE_HOME;
+  process.env.VIBE_HOME = home;
+  try {
+    return await run();
+  } finally {
+    if (previous === undefined) delete process.env.VIBE_HOME;
+    else process.env.VIBE_HOME = previous;
+  }
+}
+
+/** Exécute avec le faux binaire en tête de PATH, puis restaure l'environnement du processus. */
+async function withPath<T>(bin: string, run: () => Promise<T>): Promise<T> {
+  const previous = process.env.PATH;
+  process.env.PATH = `${bin}${path.delimiter}${previous ?? ''}`;
+  try {
+    return await run();
+  } finally {
+    process.env.PATH = previous;
+  }
+}
 
 test('a local Codex batch runs without sbx or Docker, keeps the user workspace intact and cleans integrated clones', async t => {
   const f = await localFixture(t, [task('work', 'codex')], async (id, clone) => {
@@ -199,18 +280,179 @@ test('a local Pi task reuses native configuration without imposing Mistral or re
   assert.ok(f.seen.every(req => req.agent === 'pi' || req.agent === 'codex'));
 });
 
-test('a local Vibe task fails with an explicit diagnostic instead of running another agent', async t => {
+test('a local Vibe task runs the same phases on the host and integrates its checkpoint', { timeout: 20000 }, async t => {
   const f = await localFixture(t, [task('vibe-work', 'vibe')]);
-  const state = await f.service().run(f.batchFile, { mode: 'local' });
-  assert.equal(state.status, 'failed');
-  assert.equal(f.seen.length, 0, 'no local agent ran for a Vibe task');
+  const fake = await fakeVibeBinary(f.root);
+  const state = await withPath(fake.bin, () => local(f).run(f.batchFile, { mode: 'local' }));
+  assert.equal(state.status, 'succeeded');
+  assert.equal(state.mode, 'local');
+  assert.equal(git(f.repo, 'show', `${state.integrationBranch}:vibe.txt`), 'vibe local result');
+  assert.equal(git(f.repo, 'rev-parse', 'HEAD'), f.head, 'the user workspace is never touched');
+  assert.equal(git(f.repo, 'status', '--porcelain=v1'), f.dirty);
   const attempt = state.tasks[0].attempts[0];
-  assert.equal(attempt.status, 'failed');
-  assert.deepEqual(attempt.diagnostics?.map(diagnostic => diagnostic.code), ['agent_runtime_unavailable'],
-    'the missing Vibe runtime is a distinct diagnostic, not a manifest validation error');
-  assert.match(attempt.diagnostics![0].message, /vibe/i);
-  assert.equal(attempt.resource, undefined, 'no execution resource was recorded for a missing runtime');
+  assert.deepEqual(attempt.diagnostics, []);
+  assert.ok(attempt.checkpoint?.bundlePath, 'the private clone produced a durable checkpoint');
+  const invocations = await viewInvocations(fake.log);
+  assert.deepEqual(invocations.map(invocation => invocation.phase), ['implement', 'review'],
+    'the implementer phase then the independent review, as in sandbox mode');
+  for (const invocation of invocations) {
+    assert.equal(invocation.argv[invocation.argv.indexOf('--output') + 1], 'streaming');
+    assert.ok(invocation.argv.includes('--auto-approve'), 'no approval can wait for a missing terminal');
+    assert.ok(invocation.argv.includes('--trust'), 'the private clone is trusted for this invocation only');
+    // Le clone intégré a déjà été nettoyé : seul le préfixe /private de macOS distingue les deux.
+    assert.equal(withoutPrivatePrefix(invocation.argv[invocation.argv.indexOf('--workdir') + 1]),
+      withoutPrivatePrefix(invocation.cwd));
+    assert.ok(withoutPrivatePrefix(invocation.cwd).startsWith(path.join(f.root, 'runs')),
+      'the agent works in the attempt clone');
+    assert.ok(!withoutPrivatePrefix(invocation.cwd).endsWith(f.repo), 'never in the user repository');
+  }
+  const [implementer, reviewer] = invocations.map(invocation => invocation.argv);
+  assert.match(implementer[implementer.indexOf('--session-id') + 1], /^[0-9a-f-]{36}$/,
+    'the implementer opens a session under a generated identity');
+  assert.ok(!reviewer.includes('--session-id') && !reviewer.includes('--resume'),
+    'the reviewer opens a fresh session that cannot collide');
+  const evidence = path.join(path.dirname(attempt.stdoutPath!), 'vibe-output', 'implement', 'export.json');
+  assert.equal(JSON.parse(await readFile(evidence, 'utf8')).outcome, 'finished', 'the session export is kept');
+  assert.match(await readFile(attempt.reportPath!, 'utf8'), /Independent review cycle 1: approved/);
+});
+
+
+
+test('a local Vibe task reads the native configuration without copying or overwriting it', { timeout: 20000 }, async t => {
+  const f = await localFixture(t, [task('vibe-work', 'vibe')]);
+  const fake = await fakeVibeBinary(f.root);
+  const native = path.join(f.root, 'native-vibe');
+  await mkdir(path.join(native, 'agents'), { recursive: true });
+  await writeFile(path.join(native, 'config.toml'),
+    'active_model = "native-model"\n[providers]\napi_key = "sk-slopify-sentinel-212"\n');
+  await writeFile(path.join(native, 'agents', 'personal.toml'), 'display_name = "Personal"\ninstructions = "mine"\n');
+  const before = await snapshot(native);
+  const state = await withVibeHome(native, () => withPath(fake.bin, () => local(f).run(f.batchFile, { mode: 'local' })));
+  assert.equal(state.status, 'succeeded');
+  assert.deepEqual(await snapshot(native), before, 'the user Vibe home is read as-is and never written');
+  const attempt = state.tasks[0].attempts[0];
+  const directory = path.dirname(attempt.stdoutPath!);
+  // Aucune preuve persistée ne contient le secret de la configuration native : rien n'est copié.
+  for (const [file, content] of Object.entries(await snapshot(directory))) {
+    assert.ok(!content.includes('sk-slopify-sentinel-212'), `no evidence copies the native credential: ${file}`);
+  }
+  // Les profils revieweurs vivent dans la tentative, pas dans le home de l'utilisateur.
+  const profiles = path.join(directory, 'vibe-config', 'agents');
+  for (const axis of ['standards', 'spec']) {
+    assert.match(await readFile(path.join(profiles, `${axis}.toml`), 'utf8'), /agent_type = "subagent"/);
+  }
+  const [implementer] = await viewInvocations(fake.log);
+  assert.ok(implementer.projectConfig, 'Vibe reads a project configuration layer of its own');
+  assert.match(implementer.projectConfig, /^max_subagents = 2$/m, 'the review fan-out is capped');
+  assert.ok(implementer.projectConfig.includes(`agent_paths = [${JSON.stringify(profiles)}]`),
+    'the staged reviewer profiles are the ones Vibe discovers');
+  assert.equal(git(f.repo, 'show', `${state.integrationBranch}:vibe.txt`), 'vibe local result');
+  assert.throws(() => git(f.repo, 'show', `${state.integrationBranch}:.vibe/config.toml`),
+    'the adapter configuration never enters the published checkpoint');
+});
+
+test('a missing Vibe binary is diagnosed before any model call, with no process recorded', async t => {
+  const f = await localFixture(t, [task('vibe-work', 'vibe')]);
+  const state = await withoutVibeOnPath(() => local(f).run(f.batchFile, { mode: 'local' }));
+  assert.equal(state.status, 'failed');
+  const attempt = state.tasks[0].attempts[0];
+  assert.deepEqual(attempt.diagnostics?.map(diagnostic => diagnostic.code), ['vibe_capability'],
+    'the absent binary is its own diagnostic, not an ordinary task failure');
+  assert.match(attempt.diagnostics![0].message, /not found on the host PATH/);
+  assert.equal(attempt.processIdentity, undefined, 'no probe process is recorded as the attempt agent');
   assert.equal(git(f.repo, 'rev-parse', state.integrationBranch), f.head, 'the integration branch never moved');
+});
+
+test('an unusable Vibe binary is diagnosed distinctly from a missing one', async t => {
+  const f = await localFixture(t, [task('vibe-work', 'vibe')]);
+  const fake = await fakeVibeBinary(f.root, { versionExitCode: 3 });
+  const state = await withPath(fake.bin, () => local(f).run(f.batchFile, { mode: 'local' }));
+  assert.equal(state.status, 'failed');
+  assert.deepEqual(state.tasks[0].attempts[0].diagnostics?.map(diagnostic => diagnostic.code), ['vibe_capability']);
+  assert.match(state.tasks[0].attempts[0].diagnostics![0].message, /installed but unusable/);
+  assert.equal(await fake.invocationCount(), 0, 'no phase ran after a failed probe');
+});
+
+test('a Vibe startup failure stops its descendants instead of leaving an orphan', { timeout: 20000 }, async t => {
+  if (process.platform === 'win32') return;
+  const f = await localFixture(t, [task('vibe-work', 'vibe')]);
+  const childPidFile = path.join(f.root, 'descendant.pid');
+  const fake = await fakeVibeBinary(f.root, { implementExitCode: 3, childPidFile });
+  const state = await withPath(fake.bin, () => local(f).run(f.batchFile, { mode: 'local' }));
+  assert.equal(state.status, 'failed');
+  const attempt = state.tasks[0].attempts[0];
+  assert.deepEqual(attempt.diagnostics?.map(diagnostic => diagnostic.code), ['vibe_invocation_failed']);
+  assert.match(attempt.diagnostics![0].message, /exited with code 3/);
+  assert.match(attempt.diagnostics![0].message, /could not start/, 'the observed stderr is reported');
+  const descendant = Number((await readFile(childPidFile, 'utf8')).trim());
+  assert.ok(descendant > 1, 'the failing phase recorded its descendant');
+  await settle();
+  assert.equal(isAlive(descendant), false, 'the process group was stopped, not orphaned');
+});
+
+test('a project that owns its own Vibe configuration is never rewritten by the adapter', async t => {
+  const f = await localFixture(t, [task('vibe-work', 'vibe')]);
+  const fake = await fakeVibeBinary(f.root);
+  // Le dépôt utilisateur livre sa propre couche de configuration Vibe, suivie par Git.
+  const owned = 'max_subagents = 8\n# the project owns this file\n';
+  await mkdir(path.join(f.repo, '.vibe'), { recursive: true });
+  await writeFile(path.join(f.repo, '.vibe', 'config.toml'), owned);
+  git(f.repo, 'add', '.vibe/config.toml');
+  git(f.repo, 'commit', '-qm', 'project vibe configuration');
+  const head = git(f.repo, 'rev-parse', 'HEAD');
+  const state = await withPath(fake.bin, () => local(f).run(f.batchFile, { mode: 'local' }));
+  assert.equal(git(f.repo, 'rev-parse', 'HEAD'), head, 'the user workspace is untouched');
+  const attempt = state.tasks[0].attempts[0];
+  assert.equal(state.status, 'failed');
+  assert.deepEqual(attempt.diagnostics?.map(diagnostic => diagnostic.code), ['vibe_capability'],
+    'an owned configuration is refused, never silently rewritten');
+  assert.match(attempt.diagnostics![0].message, /\.vibe\/config\.toml/);
+  assert.equal(await fake.invocationCount(), 0, 'nothing runs without a declared review cap');
+  assert.equal(await readFile(path.join(f.repo, '.vibe', 'config.toml'), 'utf8'), owned,
+    'the project configuration is byte-identical after the attempt');
+});
+
+/** Faux binaire `pi` : le même flux que la vraie CLI locale, sans fournisseur. */
+const piStub = String.raw`#!/usr/bin/env node
+require('node:fs').writeFileSync('pi.txt', 'pi local result');
+process.stdout.write(JSON.stringify({ type: 'message_end', message: { role: 'assistant',
+  content: [{ type: 'text', text: 'pi local report\nSLOPIFY_RESULT={"status":"succeeded"}' }] } }) + '\n');
+`;
+
+test('a mixed local Pi and Vibe batch names both runtimes in the report', { timeout: 20000 }, async t => {
+  const f = await localFixture(t, [task('pi-part', 'pi'), task('vibe-part', 'vibe', ['pi-part'])]);
+  const fake = await fakeVibeBinary(f.root);
+  await writeFile(path.join(fake.bin, 'pi'), piStub, { mode: 0o755 });
+  const state = await withPath(fake.bin, () => local(f).run(f.batchFile, { mode: 'local' }));
+  assert.equal(state.status, 'succeeded');
+  assert.equal(git(f.repo, 'show', `${state.integrationBranch}:pi.txt`), 'pi local result');
+  assert.equal(git(f.repo, 'show', `${state.integrationBranch}:vibe.txt`), 'vibe local result');
+  const report = formatTaskBatchReport(state);
+  assert.match(report, /pi-part: succeeded \(runtime pi\)/, 'the Pi runtime is named');
+  assert.match(report, /vibe-part: succeeded \(runtime vibe\)/, 'and so is the Vibe runtime');
+});
+
+test('a local Vibe rejection opens a correction cycle in the same conversation', { timeout: 20000 }, async t => {
+  const f = await localFixture(t, [task('vibe-work', 'vibe')]);
+  const fake = await fakeVibeBinary(f.root, { reviews: [
+    { axes: ['standards', 'spec'], verdict: 'rejected' },
+    { axes: ['standards', 'spec'], verdict: 'approved' },
+  ] });
+  const state = await withPath(fake.bin, () => local(f).run(f.batchFile, { mode: 'local' }));
+  assert.equal(state.status, 'succeeded');
+  assert.equal(git(f.repo, 'show', `${state.integrationBranch}:corrected.txt`), 'vibe corrected result');
+  const invocations = await viewInvocations(fake.log);
+  assert.deepEqual(invocations.map(invocation => invocation.phase),
+    ['implement', 'review', 'correction', 'review'], 'a rejection reopens the implementer conversation');
+  const [implementer, , correction] = invocations.map(invocation => invocation.argv);
+  const sessionId = implementer[implementer.indexOf('--session-id') + 1];
+  assert.equal(correction[correction.indexOf('--resume') + 1], sessionId,
+    'the correction resumes the implementer session instead of opening a new one');
+  assert.ok(!correction.includes('--session-id'), 'a resumed session is never re-opened under an existing identity');
+  const report = await readFile(state.tasks[0].attempts[0].reportPath!, 'utf8');
+  assert.match(report, /Independent review cycle 1: rejected/);
+  assert.match(report, /Independent review cycle 2: approved/);
+  assert.match(report, /the observed change does not match the specification/, 'the rejection reason is kept');
 });
 
 test('a mixed local Pi/Codex batch respects dependencies and integrates both results', { timeout: 15000 }, async t => {

@@ -1,0 +1,582 @@
+import { randomUUID } from 'node:crypto';
+import { chmod, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
+import * as path from 'node:path';
+import { AGENT_SELECTION_EVIDENCE, agentOutcomeDiagnostics } from '@slopify/execution';
+import type { TaskDiagnostic, TaskEffort, TaskRunBudgets } from '@slopify/execution';
+
+/** Les deux axes de la revue indépendante, déclarés comme deux sous-agents distincts. */
+export const REVIEW_AXES = ['standards', 'spec'] as const;
+export type ReviewAxis = (typeof REVIEW_AXES)[number];
+/** Les seuls outils Vibe qui ne peuvent pas modifier le dépôt : la lecture, et rien d'autre. */
+const READ_ONLY_TOOLS = ['grep', 'read_file', 'skill'];
+/** Trois rejets bloquent la tâche : aucune quatrième revue n'est ouverte. */
+const MAX_REVIEWS = 3;
+/** Fichier de configuration de session, celui que l'adaptateur possède : le plafond y est déclaré. */
+export const VIBE_CONFIG_FILE = 'config.toml';
+/** Prompt de rôle de l'implémenteur : Vibe n'a pas d'ajout, ce fichier remplace le prompt produit. */
+export const IMPLEMENTER_PROMPT = 'implementer-system-prompt.md';
+/** Prompt de rôle du revieweur : une session neuve qui délègue les deux axes. */
+export const REVIEWER_PROMPT = 'reviewer-system-prompt.md';
+/** Prompt de la tâche, préservé mot pour mot. */
+export const TASK_PROMPT = 'prompt.txt';
+/** Prompt de la revue : la mission concrète, sans le socle implémenteur. */
+const REVIEW_PROMPT = 'review.txt';
+/** Preuve normalisée des revues de la tentative, à côté de l'export brut de chaque phase. */
+const REVIEW_EVIDENCE = 'vibe-review-results.json';
+/**
+ * Effort Slopify traduit dans l'échelle de raisonnement de Vibe 3.2.3, qui n'offre que
+ * `off|low|medium|high|xhigh|max` : `none` est exactement `off`, et `minimal` n'a pas d'analogue,
+ * donc il se replie sur `low`, le plus proche niveau standard — le passer tel quel serait envoyé
+ * au fournisseur, qui le refuserait ou l'ignorerait silencieusement.
+ */
+const VIBE_THINKING_LEVELS: Record<TaskEffort, string> = {
+  none: 'off', minimal: 'low', low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max',
+};
+/** Issue d'un run Vibe arrêté sans finir : chacune garde son propre diagnostic, jamais un succès. */
+const VIBE_OUTCOME_CODES: Record<string, string> = {
+  turn_limit: 'vibe_turn_limit', token_limit: 'vibe_token_limit', price_limit: 'vibe_price_limit',
+  deadline: 'vibe_deadline', terminated: 'vibe_cancelled',
+};
+
+/** Résultat d'une phase : la forme rendue par l'adaptateur, réutilisée par la boucle. */
+export interface PhaseResult {
+  exitCode: number;
+  report: string;
+  diagnostics: TaskDiagnostic[];
+}
+
+/** Une invocation headless observée : son issue, son flux brut et son dernier message assistant. */
+export interface PhaseOutcome extends PhaseResult {
+  message: string;
+  stream: string;
+}
+
+/** La tentative observée par les phases : texte approuvé, bases Git et identité durable. */
+export interface VibeAttemptTask {
+  taskId: string;
+  attemptId: string;
+  prompt: string;
+  taskBaseCommit: string;
+  runBaseCommit: string;
+  /** Effort déclaré par la tâche, traduit en niveau de raisonnement à l'ouverture de session. */
+  effort?: TaskEffort;
+  /** Plafonds du run entier, appliqués à chaque invocation, corrections et revues comprises. */
+  budgets?: TaskRunBudgets;
+}
+
+/** Chemins tels que le processus Vibe les voit : chemins conteneur en sandbox, chemins hôte en local. */
+export interface VibePaths {
+  /** Clone privé où l'agent travaille. */
+  workspace: string;
+  /** Contexte gelé du lot (spec.md, harness.txt). */
+  context: string;
+  /** Diff du changement observé, publié avant chaque revue. */
+  change: string;
+  /** Répertoires des prompts, des profils revieweurs et de la configuration. */
+  config: string;
+  /** Répertoires des exports et des journaux de session, un sous-répertoire par phase. */
+  output: string;
+}
+
+/**
+ * Transport d'une tentative Vibe : staging des fichiers, sonde de capacité, profils revieweurs,
+ * invocation headless et collecte des preuves. La boucle des phases ne connaît ni `sbx` ni
+ * `spawn` : elle ne voit que ce contrat, donc la sandbox et l'hôte exécutent les mêmes phases.
+ */
+export interface VibeAttemptEnvironment {
+  /** Répertoire de la tentative : exports collectés, preuves et rapport. */
+  readonly resultDirectory: string;
+  readonly paths: VibePaths;
+  /** Phrase exacte décrivant l'origine des skills officiels dans cet environnement. */
+  readonly skills: string;
+  /** Contenu du `config.toml` que ce transport installe à l'endroit où Vibe le lit. */
+  readonly sessionConfig: string;
+  /** Lit le socle commun écrit par l'exécuteur, que l'adaptateur ne possède pas. */
+  readHarness(): Promise<string>;
+  /** Publie les fichiers de configuration de la tentative ; rend l'échec sinon. */
+  publish(files: ReadonlyMap<string, string>): Promise<PhaseResult | undefined>;
+  /** Sonde les capacités avant tout appel modèle ; rend l'échec sinon. */
+  probe(): Promise<PhaseResult | undefined>;
+  /** Installe les profils revieweurs et le plafond de sous-agents là où Vibe les découvre. */
+  installReviewers(): Promise<PhaseResult | undefined>;
+  /** Publie le diff observé, en lecture seule, pour les revieweurs. */
+  publishChange(): Promise<PhaseResult | undefined>;
+  /** Une invocation headless : le transport crée le répertoire de sortie et collecte l'export. */
+  runPhase(name: string, args: string[]): Promise<PhaseOutcome>;
+}
+
+/** Une revue observée : ce que la session a prouvé, et ce que son verdict a décidé. */
+interface ReviewCycle {
+  cycle: number;
+  reviewerSessionId?: string;
+  axes: Record<ReviewAxis, boolean>;
+  axesSource?: 'export' | 'stream';
+  adjudication: 'approved' | 'rejected' | 'invalid' | 'incomplete';
+  reason?: string;
+}
+
+/**
+ * Déroule une tentative Vibe : implémentation, puis revue indépendante à deux axes et cycles de
+ * correction, avec un verdict machine sur le dernier message assistant. Les phases sont les mêmes
+ * quel que soit le transport ; seul l'environnement distingue la sandbox de l'hôte.
+ */
+export async function runVibeAttempt(task: VibeAttemptTask, environment: VibeAttemptEnvironment): Promise<PhaseResult> {
+  const harness = await environment.readHarness();
+  const files = new Map<string, string>([
+    [IMPLEMENTER_PROMPT, [harness, implementerSection(task, environment)].join('\n')],
+    [REVIEWER_PROMPT, reviewerSection(task, environment)],
+    [TASK_PROMPT, task.prompt],
+    [REVIEW_PROMPT, reviewPrompt(task, environment)],
+    [VIBE_CONFIG_FILE, environment.sessionConfig],
+  ]);
+  for (const axis of REVIEW_AXES) files.set(`agents/${axis}.toml`, reviewerProfile(axis, task, environment));
+  const published = await environment.publish(files);
+  if (published) return published;
+  // La sonde précède tout appel modèle : une capacité absente ne consomme aucun jeton.
+  const readiness = await environment.probe();
+  if (readiness) return readiness;
+  const installed = await environment.installReviewers();
+  if (installed) return installed;
+
+  // L'identité durable est celle que l'adaptateur génère : c'est elle que `--resume` exigera.
+  const implementerSessionId = randomUUID();
+  const cycles: ReviewCycle[] = [];
+  const reports: string[] = [];
+  let implementation = await implement(task, environment, implementerSessionId, 1, undefined);
+  reports.push(implementation.report);
+  if (implementation.diagnostics.length) {
+    return finish(task, environment, implementerSessionId, cycles, reports, implementation);
+  }
+  let rejection: string | undefined;
+  for (let cycle = 1; cycle <= MAX_REVIEWS; cycle++) {
+    const observed = await review(task, environment, implementerSessionId, cycle);
+    cycles.push(observed.cycle);
+    reports.push(observed.result.report);
+    if (observed.result.diagnostics.length) {
+      return finish(task, environment, implementerSessionId, cycles, reports, observed.result);
+    }
+    if (observed.cycle.adjudication === 'approved') {
+      return finish(task, environment, implementerSessionId, cycles, reports, observed.result);
+    }
+    rejection = observed.cycle.reason;
+    // Un rejet ouvre un cycle de correction dans la conversation de l'implémenteur, jamais après
+    // le troisième : la tâche est bloquée sans quatrième cycle.
+    if (cycle === MAX_REVIEWS) break;
+    implementation = await implement(task, environment, implementerSessionId, cycle + 1, rejection);
+    reports.push(implementation.report);
+    if (implementation.diagnostics.length) {
+      return finish(task, environment, implementerSessionId, cycles, reports, implementation);
+    }
+  }
+  return finish(task, environment, implementerSessionId, cycles, reports, failure('vibe_review_rejected',
+    `The independent review rejected the work ${MAX_REVIEWS} times; the task is blocked without a further cycle. Last reason: ${rejection ?? 'none given'}`));
+}
+
+/**
+ * Une phase implémenteur : la première ouvre la session sous l'identité générée, chaque
+ * correction reprend la même conversation, puis le verdict machine est adjugé.
+ */
+async function implement(task: VibeAttemptTask, environment: VibeAttemptEnvironment, sessionId: string, phase: number,
+  rejection: string | undefined): Promise<PhaseOutcome> {
+  const name = phase === 1 ? 'implement' : `correction-${phase}`;
+  let promptFile = path.join(environment.paths.config, TASK_PROMPT);
+  if (rejection !== undefined) {
+    // Le retour de revue est le seul prompt de la correction : la conversation porte déjà le ticket.
+    const relative = `correction-${phase}.txt`;
+    const published = await environment.publish(new Map([[relative, correctionPrompt(task, environment, rejection)]]));
+    if (published) return { ...published, message: '', stream: '' };
+    promptFile = path.join(environment.paths.config, relative);
+  }
+  const args = ['--prompt-file', promptFile,
+    '--system-prompt-file', path.join(environment.paths.config, IMPLEMENTER_PROMPT),
+    '--output', 'streaming', '--output-dir', path.join(environment.paths.output, name),
+    '--workdir', environment.paths.workspace,
+    // `--thinking` n'est appliqué qu'à une session neuve : une correction reprend la conversation
+    // ouverte au niveau de la tâche, et l'effort reste donc figé pour toute la tentative.
+    ...thinkingArgs(task, rejection === undefined),
+    ...(rejection === undefined ? ['--session-id', sessionId] : ['--resume', sessionId]), ...budgetArgs(task.budgets),
+    '--auto-approve', '--trust'];
+  const collected = await environment.runPhase(name, args);
+  if (collected.diagnostics.length) return collected;
+  const observed = await exported(environment.resultDirectory, name);
+  if (observed.sessionId === undefined) {
+    return phaseFailure('vibe_invocation_failed',
+      `Vibe wrote no readable export.json in ${observed.exportPath}, so the attempt has no durable session identity.`,
+      collected.report, observed.exportPath);
+  }
+  // La sélection effective est relevée sur la session qui ouvre la conversation : c'est elle que
+  // les corrections reprennent, et `--thinking` ne peut plus la changer ensuite.
+  if (phase === 1) await recordSelection(environment.resultDirectory, name, task.effort);
+  if (observed.sessionId !== sessionId) {
+    return phaseFailure('vibe_session_mismatch',
+      `Vibe ran session ${observed.sessionId} while the attempt started ${sessionId}; the durable identity is contradicted.`,
+      collected.report, observed.exportPath);
+  }
+  // Mêmes règles d'acceptation que Pi : une seule ligne SLOPIFY_RESULT dans le dernier message.
+  return { ...collected, diagnostics: agentOutcomeDiagnostics(collected.message) };
+}
+
+/**
+ * Une phase revieweur : une session neuve, sans `--session-id` ni `--resume`, qui délègue les
+ * deux axes et rend son verdict. La complétude se prouve par l'export observé, jamais par
+ * l'auto-déclaration du revieweur.
+ */
+async function review(task: VibeAttemptTask, environment: VibeAttemptEnvironment, implementerSessionId: string, cycle: number):
+  Promise<{ result: PhaseResult; cycle: ReviewCycle }> {
+  const name = `review-${cycle}`;
+  const material = await environment.publishChange();
+  if (material) return { result: material, cycle: unknownCycle(cycle) };
+  // Le plafond de sous-agents n'est pas une variable d'environnement de Vibe : il est déclaré
+  // dans la configuration de session, donc aucune surcharge n'est passée ici.
+  const args = ['--prompt-file', path.join(environment.paths.config, REVIEW_PROMPT),
+    '--system-prompt-file', path.join(environment.paths.config, REVIEWER_PROMPT),
+    '--output', 'streaming', '--output-dir', path.join(environment.paths.output, name),
+    // Une revue ouvre une session neuve à chaque cycle : le niveau de la tâche s'y applique, et
+    // les plafonds du run la bornent comme l'implémentation.
+    '--workdir', environment.paths.workspace, ...thinkingArgs(task, true), ...budgetArgs(task.budgets),
+    '--auto-approve', '--trust'];
+  const collected = await environment.runPhase(name, args);
+  if (collected.diagnostics.length) return { result: collected, cycle: unknownCycle(cycle) };
+  const observed = await exported(environment.resultDirectory, name);
+  const completeness = observedAxes(observed.export, collected.stream);
+  const observedCycle: ReviewCycle = { cycle, reviewerSessionId: observed.sessionId, axes: completeness.axes,
+    axesSource: completeness.source, adjudication: 'invalid' };
+  // Une revue qui partage l'identité de l'implémenteur n'est pas indépendante : rien ne l'accepte.
+  if (observed.sessionId === undefined || observed.sessionId === implementerSessionId) {
+    return { result: phaseFailure('vibe_review_not_fresh',
+      `The review ran session ${observed.sessionId ?? 'unknown'}, which is not a fresh session distinct from the implementer conversation ${implementerSessionId}.`,
+      collected.report, observed.exportPath), cycle: { ...observedCycle, reason: 'not a fresh session' } };
+  }
+  // Le verdict est adjugé par les règles existantes : un rejet ouvre une correction, un verdict
+  // illisible n'est jamais un succès et ne consomme aucun cycle.
+  const [verdict] = agentOutcomeDiagnostics(collected.message);
+  if (verdict?.code === 'agent_reported_failure') {
+    return { result: collected, cycle: { ...observedCycle, adjudication: 'rejected', reason: verdict.message } };
+  }
+  if (verdict) {
+    return { result: phaseFailure(verdict.code, `The independent review verdict is unusable: ${verdict.message}`,
+      collected.report, observed.exportPath), cycle: { ...observedCycle, reason: verdict.message } };
+  }
+  // Une approbation sans les deux axes réellement exécutés est refusée, distinctement d'un rejet.
+  if (completeness.source === undefined) {
+    return { result: phaseFailure('vibe_review_incomplete',
+      `The independent review approved the work without both axes: observed ${JSON.stringify(completeness.axes)} in the session export and the stream, which proves neither Standards nor Spec ran.`,
+      collected.report, observed.exportPath),
+    cycle: { ...observedCycle, adjudication: 'incomplete', reason: 'both axes are not observed' } };
+  }
+  return { result: collected, cycle: { ...observedCycle, adjudication: 'approved' } };
+}
+
+/** Export d'une phase, tel qu'il a été collecté sous la tentative : absent s'il est illisible. */
+async function exported(resultDirectory: string, name: string):
+  Promise<{ exportPath: string; export: Record<string, unknown> | undefined; sessionId?: string }> {
+  const exportPath = path.join(resultDirectory, 'vibe-output', name, 'export.json');
+  let file: Record<string, unknown> | undefined;
+  try {
+    file = record(JSON.parse(await readFile(exportPath, 'utf8')));
+  } catch {
+    file = undefined;
+  }
+  return { exportPath, export: file, sessionId: typeof file?.session_id === 'string' ? file.session_id : undefined };
+}
+
+/**
+ * Issue d'une invocation non nulle : l'export nomme la cause de l'arrêt, donc chaque plafond et
+ * l'annulation gardent leur propre diagnostic plutôt que de se fondre dans un échec ordinaire, et
+ * aucun n'est un succès. Les deux transports passent par ici : un run arrêté se lit pareil en
+ * sandbox et sur l'hôte.
+ */
+export async function stoppedPhase(resultDirectory: string, name: string, exitCode: number, stderr: string,
+  observed: { message: string; stream: string }): Promise<PhaseOutcome> {
+  const phase = await exported(resultDirectory, name);
+  const outcome = typeof phase.export?.outcome === 'string' ? phase.export.outcome : undefined;
+  const limited = outcome === undefined ? undefined : VIBE_OUTCOME_CODES[outcome];
+  const observedFailure = `Vibe exited with code ${exitCode}: ${lastLine(stderr) || 'no failure was written to stderr.'}`
+    + (outcome && outcome !== 'finished' ? ` (exported outcome ${outcome})` : '');
+  const stopped = limited === undefined ? observedFailure
+    : `Vibe ended the run with outcome ${outcome} (exit code ${exitCode}) instead of finishing: the work is `
+      + 'unfinished and the export records the stopped run.';
+  return { exitCode, report: [observed.message, stopped, `Evidence: ${phase.exportPath}`].filter(Boolean).join('\n\n'),
+    diagnostics: [{ code: limited ?? 'vibe_invocation_failed', message: stopped }],
+    message: observed.message, stream: observed.stream };
+}
+
+/**
+ * Publie la sélection effective de la tentative, relevée dans les exports de la phase : le modèle
+ * et le niveau de raisonnement que la session a réellement enregistrés. Le niveau est *lu*, jamais
+ * re-déduit de l'effort (la traduction n'est pas injective), et une valeur que l'export ne prouve
+ * pas est nommée comme demandée plutôt que présentée comme observée.
+ */
+async function recordSelection(resultDirectory: string, name: string, effort: TaskEffort | undefined): Promise<void> {
+  const directory = path.join(resultDirectory, 'vibe-output', name);
+  const summary = record(await json(path.join(directory, 'session', 'listing-summary.json')));
+  const metadata = record(summary?.metadata);
+  const config = record(record(await json(path.join(directory, 'export.json')))?.config);
+  const model = text(metadata?.active_model) ?? text(config?.active_model);
+  const observed = text(metadata?.reasoning_effort);
+  const requested = effort ? VIBE_THINKING_LEVELS[effort] : undefined;
+  const reasoningEffort = observed ?? requested;
+  if (model === undefined && reasoningEffort === undefined) return;
+  const selection = { ...(model === undefined ? {} : { model }),
+    ...(reasoningEffort === undefined ? {} : { reasoningEffort }), source: observed === undefined ? 'requested' : 'export' };
+  await writeFile(path.join(resultDirectory, AGENT_SELECTION_EVIDENCE), JSON.stringify(selection, null, 2), { mode: 0o600 });
+}
+
+/** Contenu JSON d'un fichier de preuve, ou `undefined` quand il est absent ou illisible. */
+async function json(file: string): Promise<unknown> {
+  try {
+    return JSON.parse(await readFile(file, 'utf8'));
+  } catch {
+    return undefined;
+  }
+}
+
+/** Chaîne non vide d'une valeur de preuve ; toute autre forme est ignorée. */
+function text(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() ? value : undefined;
+}
+
+/**
+ * Niveau de raisonnement demandé par la tâche, traduit dans l'échelle de Vibe. Une tâche sans
+ * effort explicite n'en reçoit aucun : Vibe garde le niveau configuré du modèle, comme avant #211.
+ */
+function thinkingArgs(task: VibeAttemptTask, freshSession: boolean): string[] {
+  if (!task.effort || !freshSession) return [];
+  return ['--thinking', VIBE_THINKING_LEVELS[task.effort]];
+}
+
+/**
+ * Les quatre plafonds du run, passés à chaque invocation : un cycle de correction est un nouveau
+ * run pour Vibe et reçoit donc son propre budget, comme la première phase et comme la revue.
+ */
+function budgetArgs(budgets: TaskRunBudgets | undefined): string[] {
+  if (!budgets) return [];
+  return [
+    ...(budgets.turns === undefined ? [] : ['--max-turns', String(budgets.turns)]),
+    ...(budgets.tokens === undefined ? [] : ['--max-tokens', String(budgets.tokens)]),
+    ...(budgets.priceUsd === undefined ? [] : ['--max-price', String(budgets.priceUsd)]),
+    ...(budgets.durationSeconds === undefined ? [] : ['--time-limit', String(budgets.durationSeconds)]),
+  ];
+}
+
+/** Section propre à Vibe ajoutée au prompt socle du lot, qui reste écrit par l'exécuteur. */
+function implementerSection(task: VibeAttemptTask, environment: VibeAttemptEnvironment): string {
+  return [
+    `Vibe harness section for task ${task.taskId}. Preserve the supplied user prompt verbatim.`,
+    `Read the complete frozen specification at ${environment.paths.context}/spec.md.`,
+    `Task baseline: ${task.taskBaseCommit}. Run baseline: ${task.runBaseCommit}.`,
+    environment.skills,
+    'Vibe has no append-system-prompt: this file replaces the product prompt, and repository AGENTS.md still applies.',
+    `Actual execution stdout and stderr are streamed to ${environment.resultDirectory}/stdout.log and ${environment.resultDirectory}/stderr.log; commands at ${environment.resultDirectory}/commands.jsonl. Keep them intact as evidence.`,
+    'Read repository AGENTS.md and every applicable standard before implementation.',
+    'An independent review follows each implementation phase and is never yours to run: do not delegate it, and do not perform it yourself.',
+    'End your final assistant message with exactly one standalone SLOPIFY_RESULT line. Missing or invalid verdicts fail the attempt.',
+  ].join('\n');
+}
+
+/** Rôle du revieweur : une session neuve qui délègue les deux axes puis rend un verdict unique. */
+function reviewerSection(task: VibeAttemptTask, environment: VibeAttemptEnvironment): string {
+  const material = path.dirname(environment.paths.change);
+  return [
+    `You are the independent Vibe reviewer of task ${task.taskId}. You never see the implementer conversation.`,
+    'Judge nothing yourself: delegate the Standards and the Spec axes, each to its own subagent.',
+    `Use the task tool exactly twice, once with agent "standards" and once with agent "spec". Never spawn a third subagent.`,
+    `Both subagents are read-only: they may inspect and report, and must never edit, commit or run a mutating command.`,
+    `The frozen specification is at ${environment.paths.context}/spec.md.`,
+    `The observed change is at ${environment.paths.change}, against the task baseline ${task.taskBaseCommit}.`,
+    `Repository standards and instructions are in the working directory. ${environment.skills}`,
+    'Approve only if both axes actually ran and neither found a breach. Report the concrete findings of each axis.',
+    'End your final assistant message with exactly one standalone line: SLOPIFY_RESULT={"status":"succeeded"} to approve, or SLOPIFY_RESULT={"status":"failed","reason":"the concrete breaches to correct"} to reject.',
+    'A rejection opens a correction cycle in the implementer conversation; an unproven approval is refused by the harness.',
+  ].join('\n');
+}
+
+/** Prompt de la session revieweur : la mission concrète, sans le socle implémenteur. */
+function reviewPrompt(task: VibeAttemptTask, environment: VibeAttemptEnvironment): string {
+  return [
+    `Review the work of task ${task.taskId} at ${environment.paths.workspace}.`,
+    `Frozen specification: ${environment.paths.context}/spec.md. Observed change: ${environment.paths.change}.`,
+    `Task baseline: ${task.taskBaseCommit}. Run baseline: ${task.runBaseCommit}.`,
+    `Delegate the Standards axis to the "standards" subagent and the Spec axis to the "spec" subagent, then render your single verdict.`,
+  ].join('\n');
+}
+
+/** Prompt d'une correction : le retour de revue, et rien qui réécrive le ticket. */
+function correctionPrompt(task: VibeAttemptTask, environment: VibeAttemptEnvironment, rejection: string): string {
+  return [
+    `The independent review of task ${task.taskId} rejected your work:`,
+    rejection,
+    'Address every finding in this same conversation, keep the approved public interfaces, run the validations and commit.',
+    `The frozen specification remains ${environment.paths.context}/spec.md.`,
+    'End your final assistant message with exactly one standalone SLOPIFY_RESULT line.',
+  ].join('\n');
+}
+
+/**
+ * Profil TOML d'un axe : un sous-agent déclaré par l'adaptateur, restreint aux outils de
+ * lecture. C'est la seule source de restriction par sous-agent chez Vibe.
+ */
+function reviewerProfile(axis: ReviewAxis, task: VibeAttemptTask, environment: VibeAttemptEnvironment): string {
+  return [
+    `display_name = ${tomlString(axis === 'standards' ? 'Standards review' : 'Spec review')}`,
+    `description = ${tomlString(`Independent read-only ${axis} review of one Slopify ticket`)}`,
+    'agent_type = "subagent"',
+    'safety = "safe"',
+    `enabled_tools = ${JSON.stringify(READ_ONLY_TOOLS).replaceAll(',', ', ')}`,
+    `instructions = ${tomlString(reviewerInstructions(axis, task, environment))}`,
+    '',
+  ].join('\n');
+}
+
+/** Consigne d'un axe : ce qu'il juge, sur quelles preuves, en lecture seule. */
+function reviewerInstructions(axis: ReviewAxis, task: VibeAttemptTask, environment: VibeAttemptEnvironment): string {
+  const focus = axis === 'standards'
+    ? 'Does the change follow the documented standards of this repository? Read AGENTS.md, every applicable instruction file and every standard it references. Distinguish a documented breach from a heuristic smell; repository standards override any baseline.'
+    : 'Does the change match what the frozen specification asked for? Quote every missing, wrong or extra requirement.';
+  return [
+    `Perform only the ${axis} review of task ${task.taskId}. You are read-only and have no shell: report, never edit and never commit.`,
+    focus,
+    `Read the complete frozen specification at ${environment.paths.context}/spec.md.`,
+    `Read the observed change at ${environment.paths.change}; it is the diff against the task baseline ${task.taskBaseCommit}.`,
+    `${environment.skills} Read the official review skill as needed.`,
+    'Report findings as a list of concrete breaches with the file and the requirement they violate, and say explicitly when an element is unverified instead of inferring it.',
+  ].join('\n');
+}
+
+/**
+ * Preuves de revue de la tentative : les cycles observés, leurs axes réellement exécutés et
+ * l'identité de session de chaque revieweur. Écrit en 0600, comme les autres preuves.
+ */
+async function writeReviewEvidence(task: VibeAttemptTask, environment: VibeAttemptEnvironment,
+  implementerSessionId: string, cycles: ReviewCycle[]): Promise<string | undefined> {
+  if (!cycles.length) return undefined;
+  const reviewPath = path.join(environment.resultDirectory, REVIEW_EVIDENCE);
+  const evidence = {
+    taskId: task.taskId, attemptId: task.attemptId, implementerSessionId,
+    cycles: cycles.map(cycle => ({
+      cycle: cycle.cycle, reviewerSessionId: cycle.reviewerSessionId, axes: cycle.axes,
+      axesSource: cycle.axesSource, adjudication: cycle.adjudication, reason: cycle.reason,
+    })),
+  };
+  await writeFile(reviewPath, JSON.stringify(evidence, null, 2), { mode: 0o600 });
+  return reviewPath;
+}
+
+/** Clôture la tentative : preuves de revue écrites, rapport lisible, diagnostics intacts. */
+async function finish(task: VibeAttemptTask, environment: VibeAttemptEnvironment, implementerSessionId: string,
+  cycles: ReviewCycle[], reports: string[], result: PhaseResult): Promise<PhaseResult> {
+  const reviewPath = await writeReviewEvidence(task, environment, implementerSessionId, cycles);
+  const summaries = cycles.map(cycle => `## Independent review cycle ${cycle.cycle}: ${cycle.adjudication}\n` +
+    `${cycle.adjudication === 'rejected' ? `${cycle.reason ?? 'no reason given'}\n` : ''}` +
+    `Axes observed (${cycle.axesSource ?? 'none'}): standards ${cycle.axes.standards ? 'ran' : 'unproven'}, ` +
+    `spec ${cycle.axes.spec ? 'ran' : 'unproven'}.`);
+  const evidence = [
+    `Vibe implementer session ${implementerSessionId}; exported evidence at ${path.join(environment.resultDirectory, 'vibe-output')}.`,
+    reviewPath ? `Observed review results: ${reviewPath}` : '',
+  ].filter(Boolean).join(' ');
+  const report = [...reports, ...summaries, evidence].filter(Boolean).join('\n\n');
+  return { ...result, report: report || result.report, diagnostics: result.diagnostics };
+}
+
+/** Axes que l'export de session prouve avoir exécutés, puis le flux en repli ; fail closed sinon. */
+function observedAxes(exported_: Record<string, unknown> | undefined, stream: string):
+  { axes: Record<ReviewAxis, boolean>; source?: 'export' | 'stream' } {
+  const fromExport = new Set<string>();
+  const subagents = exported_?.subagents;
+  if (Array.isArray(subagents)) {
+    for (const value of subagents) {
+      const name = axisName(record(value)?.agent_name);
+      if (name) fromExport.add(name);
+    }
+  }
+  const fromStream = streamedAxes(stream);
+  const complete = (names: Set<string>) => REVIEW_AXES.every(axis => names.has(axis));
+  const source = complete(fromExport) ? 'export' as const : complete(fromStream) ? 'stream' as const : undefined;
+  const observed = source === 'export' ? fromExport : source === 'stream' ? fromStream : new Set<string>();
+  return { axes: { standards: observed.has('standards'), spec: observed.has('spec') }, source };
+}
+
+/** Sous-agents nommés par le flux : `agent_result` et `effect` de type `subagent`. */
+function streamedAxes(stream: string): Set<string> {
+  const names = new Set<string>();
+  for (const line of stream.split(/\r?\n/)) {
+    const entry = record(parse(line));
+    if (!entry) continue;
+    if (entry.type === 'agent_result') {
+      const name = axisName(entry.agent_name) ?? axisName(entry.agent_path);
+      if (name) names.add(name);
+    } else if (entry.type === 'effect') {
+      const detail = record(entry.detail);
+      if (detail?.kind !== 'subagent') continue;
+      const name = axisName(detail.agent_name) ?? axisName(record(detail.input)?.agent);
+      if (name) names.add(name);
+    }
+  }
+  return names;
+}
+
+/** Dernier segment d'un nom d'agent, dans la forme que l'export et le flux partagent. */
+function axisName(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const name = value.trim().split('/').filter(Boolean).at(-1)?.toLowerCase();
+  return name || undefined;
+}
+
+/** Un cycle dont l'invocation s'est arrêtée avant toute observation. */
+function unknownCycle(cycle: number): ReviewCycle {
+  return { cycle, axes: { standards: false, spec: false }, adjudication: 'invalid', reason: 'the review did not run' };
+}
+
+/** Texte du dernier message assistant du flux `--output streaming`, seule source du verdict. */
+export function lastAssistantMessage(stream: string): string {
+  let final = '';
+  for (const line of stream.split(/\r?\n/)) {
+    const entry = record(parse(line));
+    if (entry?.type !== 'message' || entry.role !== 'assistant' || !Array.isArray(entry.content)) continue;
+    const text = entry.content.map(item => {
+      const part = record(item);
+      return part?.type === 'text' && typeof part.text === 'string' ? part.text : '';
+    }).filter(Boolean).join('\n');
+    if (text) final = text;
+  }
+  return final;
+}
+
+/** Preuves privées : répertoires en 0700, fichiers en 0600, y compris le journal de session. */
+export async function restrictEvidence(directory: string): Promise<void> {
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  const entries = await readdir(directory, { recursive: true, withFileTypes: true });
+  for (const entry of entries) await chmod(path.join(entry.parentPath, entry.name), entry.isDirectory() ? 0o700 : 0o600);
+  await chmod(directory, 0o700);
+}
+
+export function failure(code: string, message: string, exitCode = 1): PhaseResult {
+  return { exitCode, report: message, diagnostics: [{ code, message }] };
+}
+
+function phaseFailure(code: string, message: string, report: string, exportPath: string,
+  observed: { message?: string; stream?: string } = {}): PhaseOutcome {
+  return { exitCode: 1, report: [report, message, `Evidence: ${exportPath}`].filter(Boolean).join('\n\n'),
+    diagnostics: [{ code, message }], message: observed.message ?? '', stream: observed.stream ?? '' };
+}
+
+/** Chaîne TOML : les échappements JSON sont un sous-ensemble valide d'une chaîne TOML de base. */
+function tomlString(value: string): string {
+  return JSON.stringify(value);
+}
+
+export function lastLine(text: string): string {
+  return text.split(/\r?\n/).map(line => line.trim()).filter(Boolean).at(-1) ?? '';
+}
+
+function parse(line: string): unknown {
+  try {
+    return JSON.parse(line);
+  } catch {
+    return undefined;
+  }
+}
+
+export function record(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
