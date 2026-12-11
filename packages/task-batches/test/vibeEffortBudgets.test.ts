@@ -19,6 +19,8 @@ const REJECTED = `${AGENT_RESULT('standards')}\n${AGENT_RESULT('spec')}\n${ASSIS
 interface FakeVibe {
   /** Issue écrite dans l'export de la phase implémenteur ; `finished` par défaut. */
   outcome?: string;
+  /** Code de sortie du processus, indépendant de l'issue exportée : Vibe peut sortir à zéro. */
+  exitCode?: number;
   /** Nombre de revues qui rejettent avant une approbation, donc de cycles de correction. */
   rejections?: number;
   /** Modèle et niveau de raisonnement effectifs, tels que la session les a réellement enregistrés. */
@@ -118,8 +120,13 @@ async function fixture(t: { after(fn: () => Promise<void>): void }, options: Fak
         const output = containers.get(a[a.indexOf('--output-dir') + 1])!;
         await mkdir(path.join(output, 'session'), { recursive: true });
         const outcome = reviewing ? 'finished' : options.outcome ?? 'finished';
+        const exitCode = options.exitCode ?? (outcome === 'finished' ? 0 : 3);
+        // La complétude d'une revue ne se lit que dans l'export : les deux axes y sont nommés.
+        const subagents = reviewing ? ['standards', 'spec'].map(axis => ({ session_id: `${axis}-child`,
+          parent_session_id: sessionId, root_session_id: sessionId, agent_name: axis, agent_type: 'subagent',
+          status: 'idle', journal_dir: null })) : undefined;
         await writeFile(path.join(output, 'export.json'), JSON.stringify({ schema_version: 1, outcome,
-          session_id: sessionId, exit_code: outcome === 'finished' ? 0 : 3,
+          session_id: sessionId, exit_code: exitCode, ...(subagents ? { subagents } : {}),
           config: { active_model: options.session?.model ?? 'device-default' } }));
         if (!options.noListingSummary) {
           await writeFile(path.join(output, 'session', 'listing-summary.json'), JSON.stringify({ session: { session_id: sessionId },
@@ -131,8 +138,8 @@ async function fixture(t: { after(fn: () => Promise<void>): void }, options: Fak
         const stream = outcome === 'finished'
           ? reviewing ? (rejecting ? REJECTED : APPROVED) : `${ASSISTANT('implemented and committed\nSLOPIFY_RESULT={"status":"succeeded"}')}\n`
           : JSON.stringify({ type: 'notice', level: 'warning', message: `stopped on ${outcome}`, detail: { kind: 'budget' } }) + '\n';
-        return { exitCode: outcome === 'finished' ? 0 : 3, stdout: stream,
-          stderr: outcome === 'finished' ? '' : 'vibe: the run stopped on a declared limit\n' };
+        return { exitCode, stdout: stream,
+          stderr: exitCode === 0 ? '' : 'vibe: the run stopped on a declared limit\n' };
       }
       return ok();
     }
@@ -251,6 +258,23 @@ test('each budget overrun keeps its own diagnostic and its durable state, never 
     const evidence = path.join(f.storePath, state.runId, 'attempts', attempt.attemptId, 'vibe-output', 'implement', 'export.json');
     assert.equal(JSON.parse(await readFile(evidence, 'utf8')).outcome, outcome, 'the stopped run keeps its export');
     assert.match(formatTaskBatchReport(state), new RegExp(code), 'the operator report names the same cause');
+  }
+});
+
+test('a limit outcome reported with exit code zero still fails with its own diagnostic', async t => {
+  // Vibe peut écrire un arrêt sur plafond et sortir à zéro : l'export fait foi, jamais le code de
+  // sortie. Un prix épuisé ou des tours épuisés ne sont jamais un succès (#211 AC3).
+  for (const [outcome, code] of [['turn_limit', 'vibe_turn_limit'], ['price_limit', 'vibe_price_limit']] as const) {
+    const f = await fixture(t, { outcome, exitCode: 0 }, BUDGETS);
+    const state = await f.run();
+    assert.equal(state.status, 'failed', `${outcome} is never a success, even from a zero exit`);
+    const attempt = state.tasks[0].attempts[0];
+    assert.equal(attempt.status, 'failed', `${outcome} leaves a durable failed attempt`);
+    assert.deepEqual(attempt.diagnostics?.map(diagnostic => diagnostic.code), [code], `${outcome} has its own code`);
+    assert.match(attempt.diagnostics![0].message, new RegExp(outcome), 'the diagnostic names the exported outcome');
+    assert.equal(f.vibes.length, 1, 'a stopped run never opens a review');
+    const evidence = path.join(f.storePath, state.runId, 'attempts', attempt.attemptId, 'vibe-output', 'implement', 'export.json');
+    assert.equal(JSON.parse(await readFile(evidence, 'utf8')).outcome, outcome, 'the stopped run keeps its export');
   }
 });
 

@@ -57,16 +57,15 @@ export class LocalTaskExecutor implements TaskExecutor {
     const reportPath = path.join(request.resultDirectory, 'report.md');
     const eventsPath = path.join(request.resultDirectory, 'commands.jsonl');
     await Promise.all([stdoutPath, stderrPath, eventsPath].map(p => writeFile(p, '', { mode: 0o600 })));
-    // Une tentative Vibe est rédigée au fil de l'eau, avant l'écriture : ses flux bruts et son
-    // journal de commandes sont écrits par Slopify, donc Vibe ne les rédige jamais. Les autres
-    // agents gardent leurs octets d'origine, faute de changement demandé pour eux.
-    const redact = request.agent === 'vibe';
-    const stdoutWriter = createEvidenceWriter(stdoutPath, redact);
-    const stderrWriter = createEvidenceWriter(stderrPath, redact);
+    // Toute preuve que Slopify écrit est rédigée au fil de l'eau, avant l'écriture, pour tous les
+    // agents : les flux bruts, le journal de commandes et les preuves normalisées suivent une seule
+    // règle, et aucun agent ne garde ses octets d'origine.
+    const stdoutWriter = createEvidenceWriter(stdoutPath);
+    const stderrWriter = createEvidenceWriter(stderrPath);
     const log = (stream: 'stdout' | 'stderr', chunk: string) =>
       (stream === 'stdout' ? stdoutWriter : stderrWriter).write(chunk);
     const logEvent = (event: Record<string, unknown>) =>
-      appendFileSync(eventsPath, JSON.stringify(redact ? redactSecrets(event) : event) + '\n');
+      appendFileSync(eventsPath, JSON.stringify(redactSecrets(event)) + '\n');
     const logged: SubprocessExecutor = async subprocess => {
       logEvent({ type: 'start', command: subprocess.command, args: subprocess.args, time: new Date().toISOString() });
       const seen = { stdout: false, stderr: false };
@@ -188,15 +187,15 @@ export class LocalTaskExecutor implements TaskExecutor {
   }
 }
 
-function record(value: unknown): Record<string, unknown> | undefined {
+function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 }
 
 function assistantText(value: unknown): string {
-  const message = record(value);
+  const message = asRecord(value);
   if (message?.role !== 'assistant' || !Array.isArray(message.content)) return '';
   return message.content.map(value => {
-    const item = record(value);
+    const item = asRecord(value);
     return item?.type === 'text' && typeof item.text === 'string' ? item.text : '';
   }).filter(Boolean).join('\n');
 }
@@ -350,14 +349,14 @@ async function runPiLocal(request: LocalAgentRunRequest): Promise<LocalAgentRunR
   let finalParentMessage = '';
   for (const line of run.stdout.split(/\r?\n/)) {
     let event: Record<string, unknown> | undefined;
-    try { event = record(JSON.parse(line)); } catch { continue; }
+    try { event = asRecord(JSON.parse(line)); } catch { continue; }
     if (!event) continue;
     const completedMessages = event.type === 'message_end' ? [event.message]
       : event.type === 'agent_end' && Array.isArray(event.messages) ? event.messages : [];
     for (const value of completedMessages) {
       const text = assistantText(value);
       if (text) { reports.push(text); finalParentMessage = text; }
-      const message = record(value);
+      const message = asRecord(value);
       if (message?.stopReason === 'error' || message?.stopReason === 'aborted' || message?.errorMessage) {
         diagnostics.push({ code: 'pi_provider_error', message: String(message.errorMessage || message.stopReason) });
         reports.push(`Observed Pi provider error: ${String(message.errorMessage || message.stopReason)}`);
@@ -365,11 +364,11 @@ async function runPiLocal(request: LocalAgentRunRequest): Promise<LocalAgentRunR
     }
     if (event.type !== 'tool_execution_end' || event.toolName !== 'subagent') continue;
     if (event.isError === true) diagnostics.push({ code: 'pi_subagent_error', message: 'Pi subagent tool failed.' });
-    const toolResult = record(event.result);
-    const details = record(toolResult?.details);
+    const toolResult = asRecord(event.result);
+    const details = asRecord(toolResult?.details);
     const children = Array.isArray(details?.results) ? details.results : [];
     for (const value of children) {
-      const child = record(value);
+      const child = asRecord(value);
       if (!child) continue;
       const name = typeof child.agent === 'string' ? child.agent : 'unknown';
       const error = child.errorMessage || child.stderr || child.stopReason || 'unknown child failure';

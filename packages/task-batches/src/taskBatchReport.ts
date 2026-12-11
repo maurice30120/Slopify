@@ -8,17 +8,20 @@ import type { TaskWorkerPoolConfig, TaskWorkerState, TaskWorkerStatus } from '@s
 type BatchTaskCounts = Record<BatchTaskState['status'], number>;
 
 /**
- * Runtime et modèle d'une tâche, nommés ensemble : le modèle observé dans les preuves de la
- * tentative prime sur celui que la tâche déclare, et le déclaré n'est nommé que s'il diffère de
- * celui qui a servi. La sélection relevée par l'agent (#211) en est la seule source.
+ * Runtime et modèle d'une tâche, nommés ensemble : `model` porte ce que les preuves de la
+ * tentative nomment, `declaredModel` l'alias que la tâche a déclaré quand il diffère de celui qui
+ * a servi, et `requestedModel` l'alias passé à l'agent sans qu'aucune preuve ne le confirme. La
+ * sélection relevée par l'agent (#211) en est la seule source.
  */
 export interface BatchTaskSelectionView {
   /** Runner qui a exécuté la tâche. */
   runtime: TaskAgent;
-  /** Alias ou modèle qui a servi, à défaut celui que la tâche déclare. */
+  /** Modèle que les preuves nomment ; absent quand rien ne l'a observé. */
   model?: string;
   /** Modèle déclaré par la tâche, présent seulement quand il diffère de celui qui a servi. */
   declaredModel?: string;
+  /** Alias passé à l'agent sans preuve : demandé, jamais observé, donc jamais imprimé comme `model`. */
+  requestedModel?: string;
   /** Effort demandé par la tâche, quand elle en déclare un. */
   effort?: TaskEffort;
   /** Niveau de raisonnement effectivement appliqué, relevé dans les preuves. */
@@ -129,13 +132,18 @@ function workerPoolView(snapshot: TaskBatchSnapshot): BatchWorkerPoolView | unde
 /** Runtime, modèle et effort d'une tâche ; le rapport texte et le rapport JSON en dérivent tous deux. */
 function taskSelection(task: BatchTaskState): BatchTaskSelectionView {
   const observed = task.attempts.at(-1)?.agentSelection;
-  const model = observed?.model ?? task.model;
-  const declaredModel = observed?.model !== undefined && task.model !== undefined && task.model !== observed.model
-    ? task.model : undefined;
+  // Une sélection publiée fait foi : `model` ne porte que ce que les preuves nomment, et l'alias
+  // demandé garde son propre champ. Un agent sans sélection publiée (Pi, Codex) reste nommé par le
+  // modèle que son runtime applique.
+  const requestedModel = observed?.requestedModel;
+  const model = observed ? observed.model : task.model;
+  const declaredModel = requestedModel !== undefined || task.model === undefined || task.model === model
+    ? undefined : task.model;
   return {
     runtime: task.agent,
     ...(model ? { model } : {}),
     ...(declaredModel ? { declaredModel } : {}),
+    ...(requestedModel ? { requestedModel } : {}),
     ...(task.effort ? { effort: task.effort } : {}),
     ...(observed?.reasoningEffort ? { reasoningEffort: observed.reasoningEffort } : {}),
     ...(observed?.source ? { source: observed.source } : {}),
@@ -537,7 +545,9 @@ function taskDetails(task: BatchTaskState): string[] {
   const attempt = task.attempts.at(-1);
   // Le runtime et le modèle qui a servi sont nommés côte à côte ; l'effort déclaré les complète.
   const selection = taskSelection(task);
-  const model = selection.model === undefined ? undefined
+  // Un alias non observé est nommé comme demandé : le mot « model » seul reste réservé aux preuves.
+  const model = selection.model === undefined
+    ? selection.requestedModel === undefined ? undefined : `model ${selection.requestedModel} (as requested)`
     : selection.declaredModel === undefined ? `model ${selection.model}`
       : `model ${selection.model} (declared ${selection.declaredModel})`;
   const config = [`runtime ${selection.runtime}`, model, selection.effort ? `effort ${selection.effort}` : undefined]

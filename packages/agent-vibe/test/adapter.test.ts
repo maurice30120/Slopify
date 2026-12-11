@@ -248,7 +248,34 @@ test('the reviewer prompt forces the two delegations and the read-only material'
   const patch = path.join(f.resultDirectory, 'vibe-review', 'change.patch');
   assert.match(await readFile(patch, 'utf8'), /diff --git/, 'the observed change is published for the reviewers');
   assert.equal((await stat(patch)).mode & 0o077, 0, 'the observed change stays private');
+  assert.equal((await stat(patch)).mode & 0o222, 0, 'the observed change stays read-only for the reviewer');
   assert.match(reviewer, new RegExp(patch.replaceAll('/', '\\/')), 'the reviewer is told where the change is');
+});
+
+test('a review that proves its axes only in the stream is refused as incomplete', async t => {
+  const f = await fixture(t, { reviewAxes: [] });
+  const result = await createVibeTaskAdapter().run(f.context);
+  assert.notEqual(result.exitCode, 0);
+  assert.deepEqual(result.diagnostics.map(diagnostic => diagnostic.code), ['vibe_review_incomplete'],
+    'the stream is never a completeness fallback');
+});
+
+test('each Vibe phase reads only its own material, never the implementer output', async t => {
+  const f = await fixture(t);
+  await createVibeTaskAdapter().run(f.context);
+  /** Répertoires qu'une invocation peut lire en plus de son clone. */
+  const readable = (args: string[]) => args.filter((value, index) => args[index - 1] === '--add-dir');
+  const context = f.context.containerContextPath;
+  const [implementation, review] = f.invocations;
+  assert.deepEqual(readable(implementation), [context], 'the implementer reads the frozen context and nothing else');
+  assert.deepEqual(readable(review), [context, path.join(f.resultDirectory, 'vibe-review')],
+    'the reviewer reads the frozen context and the published change');
+  const output = path.join(f.resultDirectory, 'vibe-output');
+  for (const args of f.invocations) {
+    for (const directory of readable(args)) {
+      assert.ok(!directory.startsWith(output), `no phase is pointed at the exported evidence: ${directory}`);
+    }
+  }
 });
 
 for (const [label, unavailable, pattern] of [

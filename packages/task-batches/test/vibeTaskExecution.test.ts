@@ -438,13 +438,19 @@ test('an approved two-axis review publishes the task from a fresh reviewer sessi
   assert.equal(reviewerExport.session_id, f.reviewSessions[0], 'the observable reviewer identity is durable');
 });
 
-test('the stream stands in for a silent export when it names both axes', async t => {
+test('a stream-only claim of completeness is refused: the export is the only proof', async t => {
+  // La forme de sous-agent du flux n'est pas vérifiée (`docs/vibe-stream-schema.md`) : une revue
+  // qui ne nomme ses deux axes que dans son flux ne prouve rien, même avec un exit code zéro.
   const f = await fixture(t, { reviews: [{ axes: [], streamAxes: ['standards', 'spec'] }] });
   const state = await f.service().run(f.batchFile);
-  assert.equal(state.status, 'succeeded');
-  const evidence = (await reviewEvidence(path.dirname(state.tasks[0].attempts[0].stdoutPath!))).content;
-  assert.equal(evidence.cycles[0].axesSource, 'stream', 'the stream is the fallback proof');
-  assert.deepEqual(evidence.cycles[0].axes, { standards: true, spec: true });
+  assert.equal(state.status, 'failed');
+  const attempt = state.tasks[0].attempts[0];
+  assert.ok(attempt.diagnostics?.some(diagnostic => diagnostic.code === 'vibe_review_incomplete'),
+    'a silent export is an unproven review, never an approval');
+  assert.equal(git(f.repo, 'rev-parse', state.integrationBranch), f.head, 'no checkpoint is published');
+  const evidence = (await reviewEvidence(path.dirname(attempt.stdoutPath!))).content;
+  assert.equal(evidence.cycles[0].axesSource, undefined, 'no completeness source is ever claimed from the stream');
+  assert.deepEqual(evidence.cycles[0].axes, { standards: false, spec: false });
 });
 
 test('an approval with no observed axis is refused with its own diagnostic', async t => {

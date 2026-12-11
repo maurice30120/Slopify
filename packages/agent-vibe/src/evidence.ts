@@ -62,10 +62,10 @@ export async function writeEvidenceFile(file: string, value: unknown): Promise<s
   return file;
 }
 
-/** Session record de la tentative : l'en-tête de la tentative et une entrée par phase observée. */
+/** Enregistrement de session : l'en-tête de la tentative et une entrée par phase observée. */
 export async function writeSessionEvidence(resultDirectory: string,
-  record: Record<string, unknown> & { phases: PhaseEvidence[] }): Promise<string> {
-  return writeEvidenceFile(path.join(resultDirectory, SESSION_EVIDENCE), record);
+  session: Record<string, unknown> & { phases: PhaseEvidence[] }): Promise<string> {
+  return writeEvidenceFile(path.join(resultDirectory, SESSION_EVIDENCE), session);
 }
 
 /**

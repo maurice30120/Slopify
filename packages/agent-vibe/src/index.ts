@@ -1,11 +1,13 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import * as path from 'node:path';
 import type { TaskAgentAdapter, TaskAgentContext } from '@slopify/execution';
-import { failure, lastAssistantMessage, restrictEvidence, REVIEW_AXES, runVibeAttempt, stoppedPhase, VIBE_CONFIG_FILE } from './attempt.js';
-import { redactEvidenceTree } from './evidence.js';
+import { concludedPhase, failure, NO_TRACE, publishReadOnly, REVIEW_AXES, runVibeAttempt, VIBE_CONFIG_FILE,
+  vibeSessionConfig } from './attempt.js';
 import type { VibeAttemptEnvironment } from './attempt.js';
 
-export { IMPLEMENTER_PROMPT, REVIEW_AXES, REVIEWER_PROMPT, runVibeAttempt, stoppedPhase, restrictEvidence, TASK_PROMPT, VIBE_CONFIG_FILE, VIBE_UNKNOWN_MODEL } from './attempt.js';
+export { concludedPhase, failure, IMPLEMENTER_PROMPT, lastAssistantMessage, lastLine, NO_TRACE, publishReadOnly,
+  REVIEW_AXES, REVIEWER_PROMPT, runVibeAttempt, TASK_PROMPT, VIBE_CONFIG_FILE, VIBE_UNKNOWN_MODEL, vibeSessionConfig }
+  from './attempt.js';
 export type { PhaseOutcome, PhaseResult, ReviewAxis, VibeAttemptEnvironment, VibeAttemptTask, VibePaths } from './attempt.js';
 export { EVENTS_EVIDENCE, redactEvidenceTree, REVIEW_EVIDENCE, SESSION_EVIDENCE, writeEvidenceFile, writeSessionEvidence }
   from './evidence.js';
@@ -81,7 +83,7 @@ function sandboxEnvironment(context: TaskAgentContext): VibeAttemptEnvironment {
       output: CONTAINER_OUTPUT,
     },
     skills: `Official skills and all their resources are mounted readonly at ${context.skillsStore}; the official review skill is at ${context.skillsStore}/code-review/SKILL.md.`,
-    sessionConfig: sessionConfig(),
+    sessionConfig: vibeSessionConfig(),
     readHarness: async () => readFile(path.join(context.containerContextPath, 'harness.txt'), 'utf8'),
     async publish(files) {
       await mkdir(path.join(configPath, 'agents'), { recursive: true });
@@ -115,57 +117,34 @@ function sandboxEnvironment(context: TaskAgentContext): VibeAttemptEnvironment {
         `Cannot install the read-only reviewer profiles and the subagent cap: ${installed.stderr || installed.stdout}`);
     },
     async publishChange() {
-      const directory = path.join(context.resultDirectory, 'vibe-review');
-      await mkdir(directory, { recursive: true });
       const diff = await context.command(['exec', '-w', context.containerWorkspacePath, context.sandboxName,
         'git', 'diff', context.taskBaseCommit]);
       if (diff.exitCode !== 0) {
         return failure('vibe_invocation_failed', `Cannot read the change under review: ${diff.stderr || diff.stdout}`);
       }
-      await writeFile(path.join(directory, 'change.patch'), diff.stdout, { mode: 0o600 });
+      await publishReadOnly(path.join(context.resultDirectory, 'vibe-review', 'change.patch'), diff.stdout);
       return undefined;
     },
     async runPhase(name, args) {
       const created = await context.command(['exec', context.sandboxName, 'mkdir', '-p', `${CONTAINER_OUTPUT}/${name}`]);
       if (created.exitCode !== 0) {
         return { ...failure('vibe_invocation_failed',
-          `Cannot create the Vibe output directory ${CONTAINER_OUTPUT}/${name}: ${created.stderr || created.stdout}`), message: '', stream: '' };
+          `Cannot create the Vibe output directory ${CONTAINER_OUTPUT}/${name}: ${created.stderr || created.stdout}`), ...NO_TRACE };
       }
       const run = await context.command(['exec', '-w', context.containerWorkspacePath, context.sandboxName, 'vibe', ...args]);
       const collected = await context.command(['cp', `${context.sandboxName}:${CONTAINER_OUTPUT}/${name}`,
         path.join(context.resultDirectory, 'vibe-output', name)]);
-      if (collected.exitCode === 0) {
-        // La copie brute est transitoire : l'export et le journal sont rédigés puis rendus privés
-        // avant d'être lus, y compris quand la phase s'est arrêtée sur un plafond.
-        const evidence = path.join(context.resultDirectory, 'vibe-output', name);
-        await redactEvidenceTree(evidence);
-        await restrictEvidence(evidence);
-      }
-      const message = lastAssistantMessage(run.stdout);
-      if (run.exitCode !== 0) {
-        // Un arrêt sur plafond garde son propre diagnostic, lu dans l'export collecté.
-        return stoppedPhase(context.resultDirectory, name, run.exitCode, run.stderr, { message, stream: run.stdout });
-      }
-      if (collected.exitCode !== 0) {
+      // Une phase qui sort à zéro sans export collectable n'a aucune preuve : elle échoue ici, et
+      // une phase arrêtée passe par la fin de phase partagée avec le mode local.
+      if (collected.exitCode !== 0 && run.exitCode === 0) {
         return { ...failure('vibe_invocation_failed',
-          `Cannot collect the Vibe export and session journal: ${collected.stderr || collected.stdout}`), message, stream: run.stdout };
+          `Cannot collect the Vibe export and session journal: ${collected.stderr || collected.stdout}`),
+        ...NO_TRACE, stream: run.stdout };
       }
-      return { exitCode: 0, report: message, diagnostics: [], message, stream: run.stdout };
+      return await concludedPhase(context.resultDirectory, name,
+        { exitCode: run.exitCode, stderr: run.stderr, stream: run.stdout });
     },
   };
-}
-
-/**
- * Configuration de session écrite par l'adaptateur : le plafond de sous-agents de la revue y est
- * déclaré, parce que Vibe 3.2.3 ne connaît aucune variable d'environnement pour ce réglage. Le
- * fichier ne porte que ce que l'adaptateur possède : tout le reste reste aux défauts de Vibe.
- */
-function sessionConfig(): string {
-  return [
-    '# Written by the Slopify Vibe adapter: the independent review delegates one subagent per axis.',
-    `max_subagents = ${REVIEW_AXES.length}`,
-    '',
-  ].join('\n');
 }
 
 /**

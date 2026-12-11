@@ -81,9 +81,9 @@ export class TaskWorkerPool {
     const evidence=path.join(resultDirectory,'worker-commands.jsonl');
     // Une trace de commande est une preuve : elle est rédigée avant écriture, comme le journal
     // principal, parce qu'une sortie d'erreur peut citer une ressource du worker.
-    const record=(value:Record<string,unknown>)=>appendFileSync(evidence,JSON.stringify(redactSecrets(value))+'\n');
-    record({type:'start',time:new Date().toISOString(),command:request.command,args:request.args});
-    try{const result=await this.execute(request);record({type:'end',time:new Date().toISOString(),exitCode:result.exitCode,stderr:result.stderr});return result;}catch(error){record({type:'error',time:new Date().toISOString(),error:String(error)});throw error;}
+    const appendRecord=(value:Record<string,unknown>)=>appendFileSync(evidence,JSON.stringify(redactSecrets(value))+'\n');
+    appendRecord({type:'start',time:new Date().toISOString(),command:request.command,args:request.args});
+    try{const result=await this.execute(request);appendRecord({type:'end',time:new Date().toISOString(),exitCode:result.exitCode,stderr:result.stderr});return result;}catch(error){appendRecord({type:'error',time:new Date().toISOString(),error:String(error)});throw error;}
   }
   private async control(worker:Worker,request:TaskExecutionRequest,args:string[]):Promise<SubprocessResult>{
     const result=await this.appendEvidence({command:'sbx',args,cwd:request.workspacePath,stdin:'ignore',signal:request.signal},request.resultDirectory);

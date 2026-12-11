@@ -51,14 +51,13 @@ export class DockerTaskExecutor implements TaskExecutor {
     const reportPath=path.join(request.resultDirectory,'report.md');
     const eventsPath=path.join(request.resultDirectory,'commands.jsonl');
     await Promise.all([stdoutPath,stderrPath,eventsPath].map(p=>writeFile(p,'',{mode:0o600})));
-    // Une tentative Vibe est rédigée au fil de l'eau, avant l'écriture : ses flux bruts et son
-    // journal de commandes sont écrits par Slopify, donc Vibe ne les rédige jamais. Les autres
-    // agents gardent leurs octets d'origine, faute de changement demandé pour eux.
-    const redact=request.agent==='vibe';
-    const stdoutWriter=createEvidenceWriter(stdoutPath,redact);
-    const stderrWriter=createEvidenceWriter(stderrPath,redact);
+    // Toute preuve que Slopify écrit est rédigée au fil de l'eau, avant l'écriture, pour tous les
+    // agents : les flux bruts, le journal de commandes et les preuves normalisées suivent une seule
+    // règle, et aucun agent ne garde ses octets d'origine.
+    const stdoutWriter=createEvidenceWriter(stdoutPath);
+    const stderrWriter=createEvidenceWriter(stderrPath);
     const logStream=(stream:'stdout'|'stderr',chunk:string)=>(stream==='stdout'?stdoutWriter:stderrWriter).write(chunk);
-    const logEvent=(event:Record<string,unknown>)=>appendFileSync(eventsPath,JSON.stringify(redact?redactSecrets(event):event)+'\n');
+    const logEvent=(event:Record<string,unknown>)=>appendFileSync(eventsPath,JSON.stringify(redactSecrets(event))+'\n');
     let lease:WorkerLease|undefined;
     const logged:SubprocessExecutor=async subprocess=>{
 /** Coordonne cette étape du cycle de vie du pipeline, en préservant l'état durable et les erreurs observables. */

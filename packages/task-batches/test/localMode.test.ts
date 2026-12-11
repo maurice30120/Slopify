@@ -390,6 +390,20 @@ test('a Vibe startup failure stops its descendants instead of leaving an orphan'
   assert.equal(isAlive(descendant), false, 'the process group was stopped, not orphaned');
 });
 
+test('a local run whose export reports a limit fails even with a zero exit code', { timeout: 20000 }, async t => {
+  const f = await localFixture(t, [task('vibe-work', 'vibe')]);
+  const fake = await fakeVibeBinary(f.root, { exportFields: { outcome: 'price_limit', exit_code: 3 } });
+  const state = await withPath(fake.bin, () => local(f).run(f.batchFile, { mode: 'local' }));
+  assert.equal(state.status, 'failed', 'a limit is never a success, whatever the exit code says');
+  const attempt = state.tasks[0].attempts[0];
+  assert.deepEqual(attempt.diagnostics?.map(diagnostic => diagnostic.code), ['vibe_price_limit']);
+  assert.match(attempt.diagnostics![0].message, /price_limit/, 'the diagnostic names the exported outcome');
+  const exported = JSON.parse(await readFile(
+    path.join(path.dirname(attempt.stdoutPath!), 'vibe-output', 'implement', 'export.json'), 'utf8'));
+  assert.equal(exported.outcome, 'price_limit', 'the stopped run keeps its export as evidence');
+  assert.equal((await viewInvocations(fake.log)).length, 1, 'a stopped implementation never opens a review');
+});
+
 test('a project that owns its own Vibe configuration is never rewritten by the adapter', async t => {
   const f = await localFixture(t, [task('vibe-work', 'vibe')]);
   const fake = await fakeVibeBinary(f.root);
@@ -411,6 +425,26 @@ test('a project that owns its own Vibe configuration is never rewritten by the a
   assert.equal(await readFile(path.join(f.repo, '.vibe', 'config.toml'), 'utf8'), owned,
     'the project configuration is byte-identical after the attempt');
 });
+
+test('a local Pi attempt redacts the evidence Slopify writes, exactly as a Vibe attempt does',
+  { timeout: 20000 }, async t => {
+    // La règle est celle de tout le run (#213) : Slopify rédige chaque preuve qu'il écrit, pour
+    // chaque agent. Un flux Pi n'est pas une exception au nom d'octets d'origine.
+    const secret = 'sk-live-9f8b7c6d5e4a';
+    const f = await localFixture(t, [task('pi-redacted', 'pi')], async () => 0);
+    const bin = path.join(f.root, 'bin');
+    await mkdir(bin, { recursive: true });
+    const report = `pi local report\nSLOPIFY_RESULT={"status":"succeeded"}\nprovider saw ${secret}`;
+    await writeFile(path.join(bin, 'pi'), '#!/bin/sh\ncat <<EOF\n'
+      + JSON.stringify({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: report }] } })
+      + '\nEOF\n', { mode: 0o755 });
+    const state = await withPath(bin, () => local(f).run(f.batchFile, { mode: 'local' }));
+    assert.equal(state.status, 'succeeded');
+    const stdout = await readFile(state.tasks[0].attempts[0].stdoutPath!, 'utf8');
+    assert.ok(!stdout.includes(secret), 'no Pi stream evidence keeps a credential');
+    assert.match(stdout, /pi local report/, 'the rest of the Pi stream stays readable');
+    assert.match(stdout, /\[redacted\]/);
+  });
 
 /** Faux binaire `pi` : le même flux que la vraie CLI locale, sans fournisseur. */
 const piStub = String.raw`#!/usr/bin/env node
@@ -449,13 +483,39 @@ test('a local Vibe task receives its model alias as --model and the report names
     assert.equal(invocation.argv[invocation.argv.indexOf('--model') + 1], 'mistral-large-4-0',
       'the host runs the same invocation as the sandbox, alias included');
   }
-  // Cette session n'exporte aucun modèle : l'alias demandé est nommé comme demandé, pas observé.
-  assert.deepEqual(state.tasks[0].attempts[0].agentSelection,
-    { model: 'mistral-large-4-0', source: 'requested' },
-    'the alias that opened the session is durable, with the provenance of the value');
-  assert.match(formatTaskBatchReport(state), /vibe-work: succeeded \(runtime vibe, model mistral-large-4-0\)/,
-    'the report names the runtime and the model of the task');
+  // Cette session n'exporte aucun modèle : l'alias demandé reste nommé comme demandé, jamais comme
+  // observé. `model` ne porte que ce que les preuves nomment, et l'alias vit dans `requestedModel`.
+  assert.deepEqual(state.tasks[0].attempts[0].agentSelection, { requestedModel: 'mistral-large-4-0' },
+    'the requested alias is durable under its own name, never as the observed model');
+  assert.match(formatTaskBatchReport(state),
+    /vibe-work: succeeded \(runtime vibe, model mistral-large-4-0 \(as requested\)\)/,
+    'the report says the alias was requested, so it is never read as observed');
 });
+
+test('a local reviewer invocation reaches neither the implementer export nor its session journal',
+  { timeout: 20000 }, async t => {
+    const f = await localFixture(t, [task('vibe-work', 'vibe')]);
+    const fake = await fakeVibeBinary(f.root);
+    const state = await withPath(fake.bin, () => local(f).run(f.batchFile, { mode: 'local' }));
+    assert.equal(state.status, 'succeeded');
+    const [implementation, review] = await viewInvocations(fake.log);
+    const attempt = path.dirname(state.tasks[0].attempts[0].stdoutPath!);
+    /** Répertoires qu'une invocation peut lire en plus de son clone. */
+    const readable = (invocation: { argv: string[] }) =>
+      invocation.argv.filter((value, index) => invocation.argv[index - 1] === '--add-dir');
+    // Le revieweur reçoit le contexte gelé et le diff publié, jamais le répertoire de la tentative.
+    assert.deepEqual(readable(review), [path.join(attempt, 'context'), path.join(attempt, 'vibe-review')],
+      'a reviewer sees the frozen specification and the observed change, nothing else');
+    assert.deepEqual(readable(implementation), [path.join(attempt, 'context')],
+      'the implementer reads the frozen specification, never the attempt output tree');
+    for (const directory of readable(review)) {
+      assert.ok(directory !== attempt && !directory.startsWith(path.join(attempt, 'vibe-output') + path.sep),
+        `the reviewer cannot reach the implementer export or session journal: ${directory}`);
+    }
+    // Le matériel de revue est publié en lecture seule : la revue le lit, rien ne le réécrit.
+    const patch = path.join(attempt, 'vibe-review', 'change.patch');
+    assert.equal((await stat(patch)).mode & 0o222, 0, 'the observed change is read-only for the reviewer');
+  });
 
 test('a local Vibe rejection opens a correction cycle in the same conversation', { timeout: 20000 }, async t => {
   const f = await localFixture(t, [task('vibe-work', 'vibe')]);
