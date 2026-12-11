@@ -194,7 +194,7 @@ test('a local Pi task reuses native configuration without imposing Mistral or re
   assert.equal(state.status, 'succeeded');
   assert.equal(state.mode, 'local');
   assert.equal(git(f.repo, 'show', `${state.integrationBranch}:pi.txt`), 'pi local result');
-  assert.equal(f.seen.length, 2); // implémentation + revue finale
+  assert.equal(f.seen.length, 1); // une seule tâche déclarée, aucune revue finale synthétique
   assert.ok(f.seen.every(req => req.agent === 'pi' || req.agent === 'codex'));
 });
 
@@ -284,9 +284,9 @@ test('a durable successful checkpoint is integrated on resume without replaying 
   });
   const first = await f.service().run(f.batchFile, { mode: 'local' });
   assert.equal(first.status, 'succeeded');
-  // Implémentation + revue finale : deux exécutions d'agent la première fois.
+  // Une seule tâche déclarée : une seule exécution d'agent la première fois.
   const firstRunExecutions = executions;
-  assert.equal(firstRunExecutions, 2);
+  assert.equal(firstRunExecutions, 1);
   // resume d'un run réussi ne rejoue aucun agent : les résultats durables sont réutilisés.
   const again = await f.service().resume(first.runId);
   assert.equal(again.status, 'succeeded');
@@ -379,5 +379,5 @@ test('simultaneous resume commands admit only one new local attempt', { timeout:
   }
   const completed = await firstResume;
   assert.equal(completed.status, 'succeeded');
-  assert.equal(resumedCount, 2, 'implementation and final review each run once, not twice');
+  assert.equal(resumedCount, 1, 'the single declared task runs exactly once; the losing resume-task admits nothing');
 });

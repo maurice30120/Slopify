@@ -104,7 +104,6 @@ test('tasks run en mode texte : phrases préfixées sur stderr de bout en bout e
   const started = gate(); const firstHold = gate(); const secondHold = gate();
   t.after(() => { firstHold.release(); secondHold.release(); });
   const f = await demoFixture(t, [task('demo', 'pi')], async (id, sandbox, emit) => {
-    if (id === 'final-review') { await writeFile(path.join(sandbox, 'review.txt'), 'review'); return 0; }
     if (holdForSignals) {
       started.release();
       emit('Je lis la spécification figée');
@@ -151,7 +150,6 @@ test('tasks run --json : les signaux circulent sur stderr de bout en bout et std
   const started = gate(); const firstHold = gate(); const secondHold = gate();
   t.after(() => { firstHold.release(); secondHold.release(); });
   const f = await demoFixture(t, [task('demo', 'pi')], async (id, sandbox, emit) => {
-    if (id === 'final-review') { await writeFile(path.join(sandbox, 'review.txt'), 'review'); return 0; }
     if (holdForSignals) {
       started.release();
       emit('Je lis la spécification figée');
@@ -218,7 +216,6 @@ test('tasks resume : la reprise émet ses signaux sur stderr de bout en bout et 
   t.after(() => { hold.release(); resumeHold.release(); });
   let attempt = 0;
   const f = await demoFixture(t, [task('demo', 'pi')], async (id, sandbox, emit) => {
-    if (id === 'final-review') { await writeFile(path.join(sandbox, 'review.txt'), 'review'); return 0; }
     attempt += 1;
     if (attempt === 1) {
       firstStarted.release();
@@ -267,7 +264,6 @@ test('tasks resume-task : la tentative isolée émet ses signaux sur stderr de b
   t.after(() => { hold.release(); retriedHold.release(); });
   let attempt = 0;
   const f = await demoFixture(t, [task('work', 'pi')], async (id, sandbox, emit) => {
-    if (id === 'final-review') { await writeFile(path.join(sandbox, 'review.txt'), 'review'); return 0; }
     attempt += 1;
     if (attempt === 1) {
       firstStarted.release();
@@ -295,9 +291,9 @@ test('tasks resume-task : la tentative isolée émet ses signaux sur stderr de b
   await retriedStarted.promise;
   await tickUntilSignals(retried.sink, f.clock, 1, true);
   retriedHold.release();
-  // La reprise isolée n'exécute que la tâche demandée : les vagues restantes (dont la
-  // revue finale) ne sont pas rejouées, le run durable se termine donc « failed ».
-  assert.equal(await retrying, 2);
+  // La reprise isolée n'exécute que la tâche demandée : aucune autre vague n'est
+  // rejouée, et le run durable se termine une fois cette unique tâche intégrée.
+  assert.equal(await retrying, 0);
   const events = activitySignalLines(retried.sink, true).map(line => JSON.parse(line) as { type: string; runId: string; signal: ActivitySignal });
   assert.equal(events.length, 1, 'un signal par minute levée pendant la tentative isolée');
   assert.equal(events[0].type, ACTIVITY_SIGNAL_EVENT_TYPE);
@@ -306,7 +302,7 @@ test('tasks resume-task : la tentative isolée émet ses signaux sur stderr de b
   const journal = await readAllActivitySignals(activityJournalPath(f.storePath, interrupted.runId));
   assert.deepEqual(journal, events.map(event => event.signal), 'les signaux de la tentative isolée sont journalisés dans le run');
   const final = JSON.parse(retried.sink.messages[0]);
-  assert.equal(final.status, 'failed');
+  assert.equal(final.status, 'succeeded');
   assert.equal(final.tasks[0].status, 'succeeded');
   assert.equal(final.tasks[0].attempts.length, 2, 'la reprise isolée crée une tentative distincte');
 });
@@ -333,8 +329,7 @@ test('tasks resolve-conflict : la résolution émet ses signaux sur stderr de bo
       await writeFile(path.join(sandbox, 'c.txt'), 'done');
       return 0;
     }
-    await writeFile(path.join(sandbox, 'review.txt'), 'review');
-    return 0;
+    throw new Error(`unexpected task ${id}`);
   }, { onUpdate: snapshot => { if (snapshot.conflict) conflictDetected.release(); } });
   const location = ['--cwd', f.repo, '--store', f.storePath];
   const conflictedRun = f.cli(['run', f.batchFile, ...location, '--json']);
@@ -382,8 +377,7 @@ test('tasks validate-resolution : la validation émet ses signaux sur stderr de 
       await writeFile(path.join(sandbox, 'c.txt'), 'done');
       return 0;
     }
-    await writeFile(path.join(sandbox, 'review.txt'), 'review');
-    return 0;
+    throw new Error(`unexpected task ${id}`);
   }, { onUpdate: snapshot => { if (snapshot.conflict) conflictDetected.release(); } });
   const location = ['--cwd', f.repo, '--store', f.storePath];
   const conflictedRun = f.cli(['run', f.batchFile, ...location, '--json']);
@@ -429,7 +423,6 @@ test('tasks status rattrape les dix derniers signaux du journal du run, émis pa
   const minuteDone = Array.from({ length: MINUTES }, () => gate());
   t.after(() => { for (const gateToRelease of minuteDone) gateToRelease.release(); });
   const f = await demoFixture(t, [task('demo', 'pi')], async (id, sandbox, emit) => {
-    if (id === 'final-review') { await writeFile(path.join(sandbox, 'review.txt'), 'review'); return 0; }
     started.release();
     for (let minute = 1; minute <= MINUTES; minute++) {
       emit(`Minute ${minute} : je rédige le test ${minute}`);

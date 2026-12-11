@@ -318,20 +318,19 @@ test('wall clock stays a diagnostic, labelled as time since batch creation, besi
 });
 
 
-test('manifest accounting keeps every manifest task and the final review counted', () => {
+test('manifest accounting counts the declared tasks only, without any final review', () => {
   const first = task('first', 'succeeded');
   const second = task('second', 'failed');
-  const review = { ...task('final-review', 'pending', ['first', 'second']), source: 'final-review' };
-  const snapshot = state([first, second, review]);
+  const snapshot = state([first, second]);
   const report = taskBatchReport(snapshot);
-  assert.deepEqual(report.reliability.manifest, { batchTasks: 2, finalReview: 1, total: 3, counted: 3 });
+  assert.deepEqual(report.reliability.manifest, { tasks: 2, counted: 2 });
   assert.ok(formatTaskBatchReport(snapshot).includes(
-    'Manifest: 2 manifest tasks + 1 final review = 3 tasks, 3 accounted; coverage is never hidden to look faster'),
+    'Manifest: 2 tasks, 2 accounted; coverage is never hidden to look faster'),
     'the manifest accounting line is rendered');
-  const missing = state([first, second, { ...review, source: 'other' }]);
-  const uncounted = taskBatchReport(missing);
-  assert.equal(uncounted.reliability.manifest.counted, uncounted.reliability.manifest.total,
-    'every task status is counted even without a final review');
+  assert.ok(!formatTaskBatchReport(snapshot).includes('final review'), 'the host report names no final review');
+  const uncounted = taskBatchReport(state([first]));
+  assert.equal(uncounted.reliability.manifest.counted, uncounted.reliability.manifest.tasks,
+    'every task status is counted');
 });
 
 test('the report consolidates every attempt retained for inspection', () => {

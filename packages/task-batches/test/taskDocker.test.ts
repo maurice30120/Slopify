@@ -57,7 +57,6 @@ async function fixture(t: {after(fn:()=>Promise<void>):void}, failure: boolean |
       const index=a.indexOf('git'); if(index>=0){const name=a.find(v=>sandboxes.has(v));const cwd=name?sandboxes.get(name)!:sandbox;const r=spawnSync('git',a.slice(index+1),{cwd,encoding:'utf8'});return {exitCode:r.status??1,stdout:r.stdout??'',stderr:r.stderr??''};}
       if(a.includes('codex')&&a.includes('exec')){
         const active=a.find(v=>sandboxes.has(v));const cwd=active?sandboxes.get(active)!:sandbox;
-        if(String(a.at(-1)).includes('code-review au diff complet'))return {exitCode:0,stdout:JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'Final combined review report\nSLOPIFY_RESULT={\"status\":\"succeeded\"}'}})+'\n',stderr:''};
         assert.equal(a.at(-1),prompt);assert.equal(git(cwd,'rev-parse','HEAD'),head);
         assert.equal(await readFile(path.join(cwd,'base.txt'),'utf8'),'committed base');
         await writeFile(path.join(cwd,'implemented.txt'),'implementation result');

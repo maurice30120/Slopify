@@ -145,6 +145,8 @@ export interface TaskBatchSnapshot {
   createdAt: string;
   updatedAt: string;
   context: { specFile: string; specText: string; batchFile: string };
+  /** Commandes de validation déclarées par le lot : échoées à l'Agent Hôte, jamais exécutées par un worker (ADR 0019). */
+  validationCommands?: string[];
   tasks: BatchTaskState[];
   diagnostics: TaskBatchDiagnostic[];
   conflict?: TaskBatchConflict;
@@ -255,8 +257,9 @@ export class TaskBatchService {
     const snapshot: TaskBatchSnapshot = {
       version: 1, mode, maxConcurrentTasks: Math.min(this.maxConcurrentTasks, workerPoolConfig.size), workerPoolConfig, workers: [], runId, repositoryPath: this.repositoryPath, status: 'ready', runBaseCommit,
       integrationBranch: `feature/slopify-${runId}`, createdAt: now, updatedAt: now,
+      ...(batch.validationCommands ? { validationCommands: batch.validationCommands } : {}),
       context: { specFile: frozenSpecFile, specText, batchFile: frozenBatchFile },
-      tasks: [...batch.tasks.map((task) => ({ ...task, status: 'pending' as const, attempts: [] as BatchTaskAttempt[] })), finalReviewTask(batch, runBaseCommit)], diagnostics: [],
+      tasks: batch.tasks.map((task) => ({ ...task, status: 'pending' as const, attempts: [] as BatchTaskAttempt[] })), diagnostics: [],
     };
     await this.save(snapshot);
     if (options.execute !== false) await this.executeSchedule(snapshot, options.signal);
@@ -1214,47 +1217,10 @@ export interface TaskBatch {
   specFile: string;
   /** Fichiers d'entrée locaux, suivis dans le commit de base et lus par les tâches. */
   inputFiles?: string[];
-  /** Commandes de validation du projet, figées pour la revue finale du lot. */
+  /** Commandes de validation déclarées par le lot, figées dans l'état du run et échoées dans le statut et le rapport. */
   validationCommands?: string[];
   defaults?: BatchTaskDefaults;
   tasks: BatchTask[];
-}
-
-/**
- * Étape finale du lot, alignée sur implement-spec (étape 7) : une seule revue combinée
- * de la branche d'intégration une fois tous les tickets intégrés, chaque finding
- * corrigé dans cette même tâche, puis validations du projet et commit.
- */
-function finalReviewTask(batch: TaskBatch, runBaseCommit: string): BatchTaskState {
-  const used = new Set(batch.tasks.map((task) => task.id));
-  let id = 'final-review';
-  for (let suffix = 2; used.has(id); suffix += 1) id = `final-review-${suffix}`;
-  // La revue finale suit la même logique de surcharge que les autres tâches :
-  // defaults du lot d'abord, repli sur la frontière du manifeste sans defaults.
-  const agent = batch.defaults?.agent ?? batch.tasks[0].agent;
-  const model = agent === 'codex' ? batch.defaults?.model : undefined;
-  const effort = agent === 'codex' ? batch.defaults?.effort : undefined;
-  const validation = batch.validationCommands
-    ? `Commandes de validation du lot, à exécuter exactement à la racine du dépôt :\n${batch.validationCommands.map(command => `- ${command}`).join('\n')}\n` +
-      `Chaque commande est obligatoire et doit réussir avec un code de sortie zéro. Une commande en échec ou un prérequis manquant impose un verdict failed ; ne remplace pas une commande pour obtenir un succès. Puis commite.`
-    : `Utilise les commandes de validation documentées dans le dépôt au commit ${runBaseCommit} (instructions, guides et manifests du projet), puis vérifie les critères d'acceptation de la spec figée. ` +
-      `Les commandes de build et de test applicables sont obligatoires : un échec ou un prérequis manquant impose un verdict failed. ` +
-      `Si le dépôt ne définit aucune infrastructure de build ou de test, rapporte cette absence et les vérifications réellement effectuées, sans inventer de commande ni ajouter d'infrastructure pour contourner un échec. Puis commite.`;
-  return {
-    id,
-    agent,
-    ...(model ? { model } : {}),
-    ...(effort ? { effort } : {}),
-    source: 'final-review',
-    dependsOn: batch.tasks.map((task) => task.id),
-    prompt:
-      `Tous les tickets du lot sont implémentés et intégrés sur cette branche. ` +
-      `Étape finale du lot : applique le skill officiel code-review au diff complet ${runBaseCommit}...HEAD (les deux axes, Standards et Spec), avec le contexte du run (spec figée et tickets d'origine). ` +
-      `Corrige chaque finding dans cette même tâche, sans annuler les décisions figées de la spec. ` +
-      validation,
-    status: 'pending',
-    attempts: [],
-  };
 }
 
 /** Point d'entrée record du cycle de vie du pipeline.
