@@ -429,14 +429,17 @@ test('a mixed local Pi and Vibe batch names both runtimes in the report', { time
   assert.equal(git(f.repo, 'show', `${state.integrationBranch}:vibe.txt`), 'vibe local result');
   const report = formatTaskBatchReport(state);
   assert.match(report, /pi-part: succeeded \(runtime pi\)/, 'the Pi runtime is named');
-  assert.match(report, /vibe-part: succeeded \(runtime vibe\)/, 'and so is the Vibe runtime');
+  // La session observe son modèle : le rapport nomme les deux runtimes, et le modèle avec celui
+  // que l'export prouve — la lisibilité d'un lot mixte ne dépend pas de l'agent.
+  assert.match(report, /vibe-part: succeeded \(runtime vibe, model vibe-test-model\)/,
+    'the report names the Vibe runtime and the model the export proves');
 });
 
 test('a local Vibe task receives its model alias as --model and the report names it', { timeout: 20000 }, async t => {
   const f = await localFixture(t, [task('vibe-work', 'vibe')]);
   await writeFile(f.batchFile, JSON.stringify({ specFile: 'spec.md', tasks: [
     { id: 'vibe-work', agent: 'vibe', model: 'mistral-large-4-0', dependsOn: [], prompt: 'vibe-work', source: 'vibe-work.md' }] }));
-  const fake = await fakeVibeBinary(f.root);
+  const fake = await fakeVibeBinary(f.root, { silentSelection: true });
   const state = await withPath(fake.bin, () => local(f).run(f.batchFile, { mode: 'local' }));
   assert.equal(state.status, 'succeeded');
   const invocations = await viewInvocations(fake.log);

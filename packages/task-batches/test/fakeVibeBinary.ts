@@ -26,6 +26,11 @@ export interface FakeVibeOptions {
   silentStream?: boolean;
   /** La phase n'écrit ni export ni journal de session : la tentative n'a aucune preuve exploitable. */
   noEvidence?: boolean;
+  /**
+   * La session n'imprime ni modèle actif ni niveau de raisonnement : le résumé d'index et la
+   * configuration de l'export restent muets, et seul l'alias demandé nomme la sélection.
+   */
+  silentSelection?: boolean;
   /** Champs ajoutés à l'export, comme une issue de plafond ou une erreur de fournisseur. */
   exportFields?: Record<string, unknown>;
 }
@@ -57,6 +62,7 @@ export async function fakeVibeBinary(root: string, options: FakeVibeOptions = {}
   await writeFile(path.join(bin, 'sentinel'), options.sentinel ?? '');
   await writeFile(path.join(bin, 'silent-stream'), options.silentStream ? '1' : '');
   await writeFile(path.join(bin, 'no-evidence'), options.noEvidence ? '1' : '');
+  await writeFile(path.join(bin, 'silent-selection'), options.silentSelection ? '1' : '');
   await writeFile(path.join(bin, 'export-fields.json'), JSON.stringify(options.exportFields ?? {}));
   await writeFile(path.join(bin, 'vibe'), script, { mode: 0o755 });
   const invocationCount = async () => {
@@ -118,13 +124,14 @@ const sessionId = value('--session-id') || value('--resume') || 'reviewer-sessio
 const sentinel = read(path.join(here, 'sentinel')) || '';
 const silentStream = read(path.join(here, 'silent-stream')) === '1';
 const noEvidence = read(path.join(here, 'no-evidence')) === '1';
+const silentSelection = read(path.join(here, 'silent-selection')) === '1';
 const exported = Object.assign({ schema_version: 1, vibe_version: '3.2.3', outcome: 'finished',
   stop_reason: null, error: null, session_id: sessionId, steps: 2,
   usage: { input_tokens: 10299, output_tokens: 3, cached_input_tokens: 640, total_tokens: 10302 },
   cost_usd: 0.00290578, journal_dir: 'session', started_at: '2026-12-11T11:55:12.313934Z',
   ended_at: '2026-12-11T11:55:16.784104Z', exit_code: 0,
   limits: { max_turns: null, max_price: null, max_tokens: null, time_limit_s: null },
-  config: { active_model: 'vibe-test-model', enable_subagents: true, max_subagents: 2 } },
+  config: { ...(silentSelection ? {} : { active_model: 'vibe-test-model' }), enable_subagents: true, max_subagents: 2 } },
   JSON.parse(read(path.join(here, 'export-fields.json')) || '{}'));
 if (sentinel) {
   // Ce que la vraie CLI recopie sans le rédiger : la configuration effective, un avertissement, et
@@ -155,8 +162,9 @@ if (!noEvidence) {
     context_tokens: 10302, config: { active_model: 'vibe-test-model', model_name: 'vibe-test-model',
       ...(sentinel ? { api_key: sentinel } : {}) } }));
   fs.writeFileSync(path.join(outputDir, 'session', 'listing-summary.json'), JSON.stringify({ summary_version: 1,
-    entry: { session_id: sessionId, metadata: { cwd: cwd, active_model: 'vibe-test-model', agent_name: 'accept-edits',
-      reasoning_effort: 'max' }, identity: { kind: reviewer ? 'root' : 'root', session_id: sessionId, depth: 0 } } }));
+    entry: { session_id: sessionId, metadata: { cwd: cwd, agent_name: 'accept-edits',
+      ...(silentSelection ? {} : { active_model: 'vibe-test-model', reasoning_effort: 'max' }) },
+      identity: { kind: reviewer ? 'root' : 'root', session_id: sessionId, depth: 0 } } }));
   fs.writeFileSync(path.join(outputDir, 'session', 'CURRENT'), JSON.stringify({ generation: '0000000000000020',
     session_id: sessionId, store_format: 'mistral.vibe.unified-session-store/v1' }));
   fs.writeFileSync(path.join(outputDir, 'session', 'generations', '0000000000000020', 'checkpoint.json'),
