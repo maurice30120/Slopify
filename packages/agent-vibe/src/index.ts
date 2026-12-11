@@ -20,9 +20,11 @@ type ReviewAxis = (typeof REVIEW_AXES)[number];
 const READ_ONLY_TOOLS = ['grep', 'read_file', 'skill'];
 /** Trois rejets bloquent la tâche : aucune quatrième revue n'est ouverte. */
 const MAX_REVIEWS = 3;
+/** Configuration de session de Vibe, celle que l'adaptateur possède : le plafond y est déclaré. */
+const VIBE_CONFIG_FILE = 'config.toml';
 /** Fichiers de configuration copiés dans la sandbox avant la première invocation. */
 const STAGED_FILES = ['implementer-system-prompt.md', 'reviewer-system-prompt.md', 'prompt.txt', 'review.txt',
-  ...REVIEW_AXES.map(axis => `agents/${axis}.toml`)];
+  VIBE_CONFIG_FILE, ...REVIEW_AXES.map(axis => `agents/${axis}.toml`)];
 /** Preuve normalisée des revues de la tentative, à côté de l'export brut de chaque phase. */
 const REVIEW_EVIDENCE = 'vibe-review-results.json';
 
@@ -72,16 +74,17 @@ export function createVibeTaskAdapter(): TaskAgentAdapter {
       for (const axis of REVIEW_AXES) {
         await writeFile(path.join(configPath, 'agents', `${axis}.toml`), reviewerProfile(axis, context), { mode: 0o600 });
       }
+      await writeFile(path.join(configPath, VIBE_CONFIG_FILE), vibeConfig(), { mode: 0o600 });
       const staged = await stage(context, configPath);
       if (staged) return staged;
       // La sonde précède tout appel modèle : une capacité absente ne consomme aucun jeton.
       const readiness = await context.command(['exec', context.sandboxName, 'sh', '-c', probeScript(context)]);
       if (readiness.exitCode !== 0) {
         return { exitCode: readiness.exitCode, report: readiness.stderr, diagnostics: [{ code: 'vibe_capability',
-          message: readiness.stderr.trim() || 'The Vibe binary, the official readonly skills and the prepared role prompts must be readable in the sandbox.' }] };
+          message: readiness.stderr.trim() || 'The Vibe binary, the official readonly skills, the prepared role prompts and the prepared session configuration must be readable in the sandbox.' }] };
       }
-      const profiles = await installReviewerProfiles(context);
-      if (profiles) return profiles;
+      const setup = await installReviewerSetup(context);
+      if (setup) return setup;
 
       // L'identité durable est celle que l'adaptateur génère : c'est elle que `--resume` exigera.
       const implementerSessionId = randomUUID();
@@ -184,8 +187,9 @@ async function review(context: TaskAgentContext, implementerSessionId: string, c
   const name = `review-${cycle}`;
   const material = await publishReviewMaterial(context);
   if (material) return { result: material, cycle: unknownCycle(cycle) };
-  const args = ['exec', '-w', context.containerWorkspacePath, '-e', `VIBE_MAX_SUBAGENTS=${REVIEW_AXES.length}`,
-    context.sandboxName, 'vibe',
+  // Le plafond de sous-agents n'est pas une variable d'environnement de Vibe : il est déclaré
+  // dans la configuration de session (`vibeConfig`), donc aucune surcharge n'est passée ici.
+  const args = ['exec', '-w', context.containerWorkspacePath, context.sandboxName, 'vibe',
     '--prompt-file', `${CONTAINER_CONFIG}/review.txt`, '--system-prompt-file', `${CONTAINER_CONFIG}/reviewer-system-prompt.md`,
     '--output', 'streaming', '--output-dir', `${CONTAINER_OUTPUT}/${name}`, '--workdir', context.containerWorkspacePath,
     '--auto-approve', '--trust'];
@@ -294,21 +298,28 @@ async function stage(context: TaskAgentContext, configPath: string): Promise<Pha
 }
 
 /**
- * Installe les profils revieweurs dans le répertoire d'agents Vibe de la sandbox : la seule
- * source où Vibe découvre un sous-agent. Les deux axes sont donc déclarés par l'adaptateur,
- * hors du dépôt de la tâche.
+ * Déclare les deux profils revieweurs et le plafond de sous-agents dans le VIBE_HOME de la
+ * sandbox : la seule source où Vibe découvre un sous-agent et où il lit `max_subagents`. Le
+ * fichier de configuration n'est créé que si l'adaptateur possède ce home : une configuration
+ * déjà là appartient à l'utilisateur (mode local, #212), elle n'est jamais écrasée, et la revue
+ * ne s'ouvre pas tant que le plafond n'est pas déclaré.
  */
-async function installReviewerProfiles(context: TaskAgentContext): Promise<PhaseResult | undefined> {
+async function installReviewerSetup(context: TaskAgentContext): Promise<PhaseResult | undefined> {
   const script = [
     'set -eu',
     'home=${VIBE_HOME:-$HOME/.vibe}',
     'mkdir -p "$home/agents"',
     ...REVIEW_AXES.map(axis => `cp ${shellQuote(`${CONTAINER_CONFIG}/agents/${axis}.toml`)} "$home/agents/${axis}.toml"`),
+    `if test -e "$home/${VIBE_CONFIG_FILE}"; then`,
+    `  echo "The Vibe home $home already holds a ${VIBE_CONFIG_FILE} the adapter does not own: it is never overwritten, and a review whose subagent cap is not declared never runs" >&2`,
+    '  exit 1',
+    'fi',
+    `cp ${shellQuote(`${CONTAINER_CONFIG}/${VIBE_CONFIG_FILE}`)} "$home/${VIBE_CONFIG_FILE}"`,
   ].join('\n');
   const installed = await context.command(['exec', context.sandboxName, 'sh', '-c', script]);
   if (installed.exitCode === 0) return undefined;
   return failure('vibe_capability',
-    `Cannot install the read-only reviewer profiles: ${installed.stderr || installed.stdout}`);
+    `Cannot install the read-only reviewer profiles and the subagent cap: ${installed.stderr || installed.stdout}`);
 }
 
 /**
@@ -325,6 +336,7 @@ function probeScript(context: TaskAgentContext): string {
     `test -s ${shellQuote(`${CONTAINER_CONFIG}/implementer-system-prompt.md`)}`,
     `test -s ${shellQuote(`${CONTAINER_CONFIG}/reviewer-system-prompt.md`)}`,
     `test -s ${shellQuote(`${CONTAINER_CONFIG}/prompt.txt`)}`,
+    `test -s ${shellQuote(`${CONTAINER_CONFIG}/${VIBE_CONFIG_FILE}`)}`,
   ].join('\n');
 }
 
@@ -412,6 +424,19 @@ function reviewerInstructions(axis: ReviewAxis, context: TaskAgentContext): stri
     `Read the observed change at ${material}/change.patch; it is the diff against the task baseline ${context.taskBaseCommit}.`,
     `Read repository files and the official review skill at ${context.skillsStore}/code-review/SKILL.md as needed.`,
     'Report findings as a list of concrete breaches with the file and the requirement they violate, and say explicitly when an element is unverified instead of inferring it.',
+  ].join('\n');
+}
+
+/**
+ * Configuration de session écrite par l'adaptateur : le plafond de sous-agents de la revue y est
+ * déclaré, parce que Vibe 3.2.3 ne connaît aucune variable d'environnement pour ce réglage. Le
+ * fichier ne porte que ce que l'adaptateur possède : tout le reste reste aux défauts de Vibe.
+ */
+function vibeConfig(): string {
+  return [
+    '# Written by the Slopify Vibe adapter: the independent review delegates one subagent per axis.',
+    `max_subagents = ${REVIEW_AXES.length}`,
+    '',
   ].join('\n');
 }
 

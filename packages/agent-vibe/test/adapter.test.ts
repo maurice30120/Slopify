@@ -190,7 +190,20 @@ test('the reviewer session declares two distinct read-only subagents and caps th
   const review = f.invocations[1];
   assert.ok(!review.includes('--session-id'), 'the reviewer takes no identity of its own');
   assert.ok(!review.includes('--resume'), 'the reviewer never resumes the implementer conversation');
-  assert.ok(review.includes('VIBE_MAX_SUBAGENTS=2'), 'the session caps the fan-out to the two axes');
+  // Vibe 3.2.3 n'a aucune variable d'environnement pour ce plafond : rien n'est inventé côté argv.
+  for (const command of f.commands) {
+    assert.deepEqual(command.filter(value => /^VIBE_[A-Z_]+=/.test(value)), [],
+      `no fabricated Vibe environment variable is passed: ${command.join(' ')}`);
+  }
+  for (const invocation of f.invocations) {
+    assert.ok(!invocation.includes('-e'), 'no environment override is passed to the sandbox');
+  }
+  // Le plafond est déclaré dans la configuration de session que l'adaptateur écrit et possède.
+  const sessionConfig = await readFile(path.join(f.resultDirectory, 'vibe-config', 'config.toml'), 'utf8');
+  assert.match(sessionConfig, /^max_subagents = 2$/m, 'the session configuration caps the fan-out to the two axes');
+  const staged = f.commands.filter(args => args[0] === 'cp').map(args => args[1]);
+  assert.ok(staged.some(file => file.endsWith('vibe-config/config.toml')),
+    'the session configuration is staged into the sandbox before any invocation');
   for (const axis of ['standards', 'spec']) {
     const profile = await readFile(path.join(f.resultDirectory, 'vibe-config', 'agents', `${axis}.toml`), 'utf8');
     assert.match(profile, /agent_type = "subagent"/, `${axis} is a subagent`);
@@ -201,10 +214,18 @@ test('the reviewer session declares two distinct read-only subagents and caps th
       assert.ok(!tools.includes(writing), `${axis} cannot ${writing}`);
     }
     assert.match(profile, /instructions = "[^"]*read-only/, `${axis} is told it is read-only`);
+    assert.match(profile, /safety = "safe"/, `${axis} runs under the safe policy`);
   }
-  // Les profils sont installés dans la sandbox par l'adaptateur, jamais dans le dépôt de la tâche.
+  // Les profils et le plafond sont installés dans la sandbox par l'adaptateur, jamais dans le dépôt.
   const installed = f.commands.filter(args => args[0] === 'exec' && args.some(value => value.includes('/agents/')));
   assert.equal(installed.length, 1, 'the profiles are installed once, before the first review');
+  const script = installed[0].at(-1)!;
+  assert.match(script, /home=\$\{VIBE_HOME:-\$HOME\/\.vibe\}/, 'the cap lands in the Vibe home the session reads');
+  assert.match(script, /if test -e "\$home\/config\.toml"; then/, 'an existing configuration is never clobbered');
+  assert.match(script, /cp '[^']*\/config\.toml' "\$home\/config\.toml"$/m,
+    'the declared cap is written to the Vibe home');
+  assert.ok(script.indexOf('if test -e "$home/config.toml"') < script.indexOf('cp \'/tmp/slopify-vibe-config/config.toml\''),
+    'the ownership guard runs before the write');
 });
 
 test('the reviewer prompt forces the two delegations and the read-only material', async t => {
