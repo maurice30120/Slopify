@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { chmod, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readFile, readdir } from 'node:fs/promises';
 import * as path from 'node:path';
 import { AGENT_SELECTION_EVIDENCE, agentOutcomeDiagnostics } from '@slopify/execution';
 import type { TaskDiagnostic, TaskEffort, TaskRunBudgets } from '@slopify/execution';
+import { appendWorkflowEvent, REVIEW_EVIDENCE, writeEvidenceFile, writeSessionEvidence } from './evidence.js';
+import type { EvidenceSubagent, PhaseEvidence } from './evidence.js';
 
 /** Les deux axes de la revue indépendante, déclarés comme deux sous-agents distincts. */
 export const REVIEW_AXES = ['standards', 'spec'] as const;
@@ -21,8 +23,8 @@ export const REVIEWER_PROMPT = 'reviewer-system-prompt.md';
 export const TASK_PROMPT = 'prompt.txt';
 /** Prompt de la revue : la mission concrète, sans le socle implémenteur. */
 const REVIEW_PROMPT = 'review.txt';
-/** Preuve normalisée des revues de la tentative, à côté de l'export brut de chaque phase. */
-const REVIEW_EVIDENCE = 'vibe-review-results.json';
+/** Preuves brutes collectées sous la tentative : un sous-répertoire par phase. */
+const COLLECTED_OUTPUT = 'vibe-output';
 /**
  * Effort Slopify traduit dans l'échelle de raisonnement de Vibe 3.2.3, qui n'offre que
  * `off|low|medium|high|xhigh|max` : `none` est exactement `off`, et `minimal` n'a pas d'analogue,
@@ -121,6 +123,10 @@ interface ReviewCycle {
  * quel que soit le transport ; seul l'environnement distingue la sandbox de l'hôte.
  */
 export async function runVibeAttempt(task: VibeAttemptTask, environment: VibeAttemptEnvironment): Promise<PhaseResult> {
+  // Le journal de workflow s'ouvre avant tout : même une tentative qui n'atteint jamais une session
+  // laisse un événement horodaté, et toutes ses sorties le referment.
+  await appendWorkflowEvent(environment.resultDirectory, { type: 'attempt_started', taskId: task.taskId,
+    attemptId: task.attemptId });
   const harness = await environment.readHarness();
   const files = new Map<string, string>([
     [IMPLEMENTER_PROMPT, [harness, implementerSection(task, environment)].join('\n')],
@@ -131,44 +137,45 @@ export async function runVibeAttempt(task: VibeAttemptTask, environment: VibeAtt
   ]);
   for (const axis of REVIEW_AXES) files.set(`agents/${axis}.toml`, reviewerProfile(axis, task, environment));
   const published = await environment.publish(files);
-  if (published) return published;
+  if (published) return await unreached(environment, published);
   // La sonde précède tout appel modèle : une capacité absente ne consomme aucun jeton.
   const readiness = await environment.probe();
-  if (readiness) return readiness;
+  if (readiness) return await unreached(environment, readiness);
   const installed = await environment.installReviewers();
-  if (installed) return installed;
+  if (installed) return await unreached(environment, installed);
 
   // L'identité durable est celle que l'adaptateur génère : c'est elle que `--resume` exigera.
   const implementerSessionId = randomUUID();
   const cycles: ReviewCycle[] = [];
+  const phases: PhaseEvidence[] = [];
   const reports: string[] = [];
-  let implementation = await implement(task, environment, implementerSessionId, 1, undefined);
+  let implementation = await implement(task, environment, phases, implementerSessionId, 1, undefined);
   reports.push(implementation.report);
   if (implementation.diagnostics.length) {
-    return finish(task, environment, implementerSessionId, cycles, reports, implementation);
+    return finish(task, environment, phases, implementerSessionId, cycles, reports, implementation);
   }
   let rejection: string | undefined;
   for (let cycle = 1; cycle <= MAX_REVIEWS; cycle++) {
-    const observed = await review(task, environment, implementerSessionId, cycle);
+    const observed = await review(task, environment, phases, implementerSessionId, cycle);
     cycles.push(observed.cycle);
     reports.push(observed.result.report);
     if (observed.result.diagnostics.length) {
-      return finish(task, environment, implementerSessionId, cycles, reports, observed.result);
+      return finish(task, environment, phases, implementerSessionId, cycles, reports, observed.result);
     }
     if (observed.cycle.adjudication === 'approved') {
-      return finish(task, environment, implementerSessionId, cycles, reports, observed.result);
+      return finish(task, environment, phases, implementerSessionId, cycles, reports, observed.result);
     }
     rejection = observed.cycle.reason;
     // Un rejet ouvre un cycle de correction dans la conversation de l'implémenteur, jamais après
     // le troisième : la tâche est bloquée sans quatrième cycle.
     if (cycle === MAX_REVIEWS) break;
-    implementation = await implement(task, environment, implementerSessionId, cycle + 1, rejection);
+    implementation = await implement(task, environment, phases, implementerSessionId, cycle + 1, rejection);
     reports.push(implementation.report);
     if (implementation.diagnostics.length) {
-      return finish(task, environment, implementerSessionId, cycles, reports, implementation);
+      return finish(task, environment, phases, implementerSessionId, cycles, reports, implementation);
     }
   }
-  return finish(task, environment, implementerSessionId, cycles, reports, failure('vibe_review_rejected',
+  return finish(task, environment, phases, implementerSessionId, cycles, reports, failure('vibe_review_rejected',
     `The independent review rejected the work ${MAX_REVIEWS} times; the task is blocked without a further cycle. Last reason: ${rejection ?? 'none given'}`));
 }
 
@@ -176,8 +183,8 @@ export async function runVibeAttempt(task: VibeAttemptTask, environment: VibeAtt
  * Une phase implémenteur : la première ouvre la session sous l'identité générée, chaque
  * correction reprend la même conversation, puis le verdict machine est adjugé.
  */
-async function implement(task: VibeAttemptTask, environment: VibeAttemptEnvironment, sessionId: string, phase: number,
-  rejection: string | undefined): Promise<PhaseOutcome> {
+async function implement(task: VibeAttemptTask, environment: VibeAttemptEnvironment, phases: PhaseEvidence[],
+  sessionId: string, phase: number, rejection: string | undefined): Promise<PhaseOutcome> {
   const name = phase === 1 ? 'implement' : `correction-${phase}`;
   let promptFile = path.join(environment.paths.config, TASK_PROMPT);
   if (rejection !== undefined) {
@@ -197,8 +204,11 @@ async function implement(task: VibeAttemptTask, environment: VibeAttemptEnvironm
     ...(rejection === undefined ? ['--session-id', sessionId] : ['--resume', sessionId]), ...budgetArgs(task.budgets),
     '--auto-approve', '--trust'];
   const collected = await environment.runPhase(name, args);
-  if (collected.diagnostics.length) return collected;
+  // La phase est observée avant toute décision : son export est la preuve, même quand la tentative
+  // s'arrête là, et la preuve de session la conserve.
   const observed = await exported(environment.resultDirectory, name);
+  await recordPhase(environment.resultDirectory, phases, name, collected.exitCode, observed);
+  if (collected.diagnostics.length) return collected;
   if (observed.sessionId === undefined) {
     return phaseFailure('vibe_invocation_failed',
       `Vibe wrote no readable export.json in ${observed.exportPath}, so the attempt has no durable session identity.`,
@@ -212,8 +222,11 @@ async function implement(task: VibeAttemptTask, environment: VibeAttemptEnvironm
       `Vibe ran session ${observed.sessionId} while the attempt started ${sessionId}; the durable identity is contradicted.`,
       collected.report, observed.exportPath);
   }
+  // Le verdict se lit dans le dernier message assistant, où qu'il soit publié : le flux s'il est
+  // consommé, sinon le point de reprise du journal de session (`docs/vibe-stream-schema.md`).
+  const message = await observedMessage(observed.directory, collected);
   // Mêmes règles d'acceptation que Pi : une seule ligne SLOPIFY_RESULT dans le dernier message.
-  return { ...collected, diagnostics: agentOutcomeDiagnostics(collected.message) };
+  return { ...collected, report: collected.report || message, message, diagnostics: agentOutcomeDiagnostics(message) };
 }
 
 /**
@@ -221,8 +234,8 @@ async function implement(task: VibeAttemptTask, environment: VibeAttemptEnvironm
  * deux axes et rend son verdict. La complétude se prouve par l'export observé, jamais par
  * l'auto-déclaration du revieweur.
  */
-async function review(task: VibeAttemptTask, environment: VibeAttemptEnvironment, implementerSessionId: string, cycle: number):
-  Promise<{ result: PhaseResult; cycle: ReviewCycle }> {
+async function review(task: VibeAttemptTask, environment: VibeAttemptEnvironment, phases: PhaseEvidence[],
+  implementerSessionId: string, cycle: number): Promise<{ result: PhaseResult; cycle: ReviewCycle }> {
   const name = `review-${cycle}`;
   const material = await environment.publishChange();
   if (material) return { result: material, cycle: unknownCycle(cycle) };
@@ -236,8 +249,16 @@ async function review(task: VibeAttemptTask, environment: VibeAttemptEnvironment
     '--workdir', environment.paths.workspace, ...thinkingArgs(task, true), ...budgetArgs(task.budgets),
     '--auto-approve', '--trust'];
   const collected = await environment.runPhase(name, args);
-  if (collected.diagnostics.length) return { result: collected, cycle: unknownCycle(cycle) };
   const observed = await exported(environment.resultDirectory, name);
+  await recordPhase(environment.resultDirectory, phases, name, collected.exitCode, observed);
+  if (collected.diagnostics.length) return { result: collected, cycle: unknownCycle(cycle) };
+  /** Clôt un cycle : son adjonction entre dans le journal de workflow, quelle qu'elle soit. */
+  const adjudicated = async (value: ReviewCycle): Promise<ReviewCycle> => {
+    await appendWorkflowEvent(environment.resultDirectory, { type: 'review_adjudicated', cycle: value.cycle,
+      axes: value.axes, ...(value.axesSource === undefined ? {} : { axesSource: value.axesSource }),
+      adjudication: value.adjudication });
+    return value;
+  };
   const completeness = observedAxes(observed.export, collected.stream);
   const observedCycle: ReviewCycle = { cycle, reviewerSessionId: observed.sessionId, axes: completeness.axes,
     axesSource: completeness.source, adjudication: 'invalid' };
@@ -245,39 +266,41 @@ async function review(task: VibeAttemptTask, environment: VibeAttemptEnvironment
   if (observed.sessionId === undefined || observed.sessionId === implementerSessionId) {
     return { result: phaseFailure('vibe_review_not_fresh',
       `The review ran session ${observed.sessionId ?? 'unknown'}, which is not a fresh session distinct from the implementer conversation ${implementerSessionId}.`,
-      collected.report, observed.exportPath), cycle: { ...observedCycle, reason: 'not a fresh session' } };
+      collected.report, observed.exportPath), cycle: await adjudicated({ ...observedCycle, reason: 'not a fresh session' }) };
   }
   // Le verdict est adjugé par les règles existantes : un rejet ouvre une correction, un verdict
   // illisible n'est jamais un succès et ne consomme aucun cycle.
-  const [verdict] = agentOutcomeDiagnostics(collected.message);
+  const message = await observedMessage(observed.directory, collected);
+  const [verdict] = agentOutcomeDiagnostics(message);
   if (verdict?.code === 'agent_reported_failure') {
-    return { result: collected, cycle: { ...observedCycle, adjudication: 'rejected', reason: verdict.message } };
+    return { result: collected, cycle: await adjudicated({ ...observedCycle, adjudication: 'rejected', reason: verdict.message }) };
   }
   if (verdict) {
     return { result: phaseFailure(verdict.code, `The independent review verdict is unusable: ${verdict.message}`,
-      collected.report, observed.exportPath), cycle: { ...observedCycle, reason: verdict.message } };
+      collected.report, observed.exportPath), cycle: await adjudicated({ ...observedCycle, reason: verdict.message }) };
   }
   // Une approbation sans les deux axes réellement exécutés est refusée, distinctement d'un rejet.
   if (completeness.source === undefined) {
     return { result: phaseFailure('vibe_review_incomplete',
       `The independent review approved the work without both axes: observed ${JSON.stringify(completeness.axes)} in the session export and the stream, which proves neither Standards nor Spec ran.`,
       collected.report, observed.exportPath),
-    cycle: { ...observedCycle, adjudication: 'incomplete', reason: 'both axes are not observed' } };
+    cycle: await adjudicated({ ...observedCycle, adjudication: 'incomplete', reason: 'both axes are not observed' }) };
   }
-  return { result: collected, cycle: { ...observedCycle, adjudication: 'approved' } };
+  return { result: collected, cycle: await adjudicated({ ...observedCycle, adjudication: 'approved' }) };
 }
 
 /** Export d'une phase, tel qu'il a été collecté sous la tentative : absent s'il est illisible. */
-async function exported(resultDirectory: string, name: string):
-  Promise<{ exportPath: string; export: Record<string, unknown> | undefined; sessionId?: string }> {
-  const exportPath = path.join(resultDirectory, 'vibe-output', name, 'export.json');
+async function exported(resultDirectory: string, name: string): Promise<{
+  exportPath: string; directory: string; export: Record<string, unknown> | undefined; sessionId?: string }> {
+  const directory = path.join(resultDirectory, COLLECTED_OUTPUT, name);
+  const exportPath = path.join(directory, 'export.json');
   let file: Record<string, unknown> | undefined;
   try {
     file = record(JSON.parse(await readFile(exportPath, 'utf8')));
   } catch {
     file = undefined;
   }
-  return { exportPath, export: file, sessionId: typeof file?.session_id === 'string' ? file.session_id : undefined };
+  return { exportPath, directory, export: file, sessionId: typeof file?.session_id === 'string' ? file.session_id : undefined };
 }
 
 /**
@@ -308,18 +331,86 @@ export async function stoppedPhase(resultDirectory: string, name: string, exitCo
  * pas est nommée comme demandée plutôt que présentée comme observée.
  */
 async function recordSelection(resultDirectory: string, name: string, effort: TaskEffort | undefined): Promise<void> {
-  const directory = path.join(resultDirectory, 'vibe-output', name);
+  const observed = await observedSelection(path.join(resultDirectory, COLLECTED_OUTPUT, name));
+  const requested = effort ? VIBE_THINKING_LEVELS[effort] : undefined;
+  const reasoningEffort = observed.reasoningEffort ?? requested;
+  if (observed.model === undefined && reasoningEffort === undefined) return;
+  const selection = { ...(observed.model === undefined ? {} : { model: observed.model }),
+    ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+    source: observed.reasoningEffort === undefined ? 'requested' : 'export' };
+  await writeEvidenceFile(path.join(resultDirectory, AGENT_SELECTION_EVIDENCE), selection);
+}
+
+/**
+ * Sélection effective d'une phase, *lue* dans ses preuves : le résumé d'index de la session — forme
+ * réelle, `entry.metadata`, avec la forme historique `metadata` conservée — et, à défaut, la
+ * configuration de l'export. Le niveau de raisonnement n'est jamais re-déduit de l'effort : la
+ * traduction n'est pas injective, donc seul ce que la session a enregistré compte.
+ */
+async function observedSelection(directory: string): Promise<{ model?: string; reasoningEffort?: string }> {
   const summary = record(await json(path.join(directory, 'session', 'listing-summary.json')));
-  const metadata = record(summary?.metadata);
+  const metadata = record(summary?.metadata) ?? record(record(summary?.entry)?.metadata);
   const config = record(record(await json(path.join(directory, 'export.json')))?.config);
   const model = text(metadata?.active_model) ?? text(config?.active_model);
-  const observed = text(metadata?.reasoning_effort);
-  const requested = effort ? VIBE_THINKING_LEVELS[effort] : undefined;
-  const reasoningEffort = observed ?? requested;
-  if (model === undefined && reasoningEffort === undefined) return;
-  const selection = { ...(model === undefined ? {} : { model }),
-    ...(reasoningEffort === undefined ? {} : { reasoningEffort }), source: observed === undefined ? 'requested' : 'export' };
-  await writeFile(path.join(resultDirectory, AGENT_SELECTION_EVIDENCE), JSON.stringify(selection, null, 2), { mode: 0o600 });
+  return { ...(model === undefined ? {} : { model }), reasoningEffort: text(metadata?.reasoning_effort) };
+}
+
+/**
+ * Enregistre une phase observée : son export est la source, le flux n'y sert à rien. Elle entre
+ * dans la preuve de session et son achèvement dans le journal de workflow, y compris quand elle a
+ * échoué — une tentative sans preuve exploitable reste une tentative documentée.
+ */
+async function recordPhase(resultDirectory: string, phases: PhaseEvidence[], phase: string, exitCode: number,
+  observed: { export: Record<string, unknown> | undefined; sessionId?: string }): Promise<void> {
+  const file = observed.export;
+  const selection = await observedSelection(path.join(resultDirectory, COLLECTED_OUTPUT, phase));
+  const subagents = subagentsOf(file);
+  phases.push({
+    phase, exitCode,
+    ...(observed.sessionId === undefined ? {} : { sessionId: observed.sessionId }),
+    ...exportedFields(file),
+    ...(selection.model === undefined ? {} : { model: selection.model }),
+    ...(selection.reasoningEffort === undefined ? {} : { reasoningEffort: selection.reasoningEffort }),
+    ...(subagents.length ? { subagents } : {}),
+    exportPath: path.join(COLLECTED_OUTPUT, phase, 'export.json'),
+    journalDir: path.join(COLLECTED_OUTPUT, phase, 'session'),
+  });
+  await appendWorkflowEvent(resultDirectory, { type: 'phase_finished', phase, exitCode,
+    ...(observed.sessionId === undefined ? {} : { sessionId: observed.sessionId }),
+    ...(typeof file?.outcome === 'string' ? { outcome: file.outcome } : {}) });
+}
+
+/** Champs d'export qui font la preuve d'une phase : issue, arrêt, erreur, usage, coût et plafonds. */
+function exportedFields(file: Record<string, unknown> | undefined): Partial<PhaseEvidence> {
+  if (!file) return {};
+  return {
+    ...(typeof file.outcome === 'string' ? { outcome: file.outcome } : {}),
+    ...(file.stop_reason === null || file.stop_reason === undefined ? {} : { stopReason: file.stop_reason }),
+    ...(file.error === null || file.error === undefined ? {} : { error: file.error }),
+    ...(record(file.usage) === undefined ? {} : { usage: file.usage }),
+    ...(typeof file.cost_usd === 'number' ? { costUsd: file.cost_usd } : {}),
+    ...(typeof file.steps === 'number' ? { steps: file.steps } : {}),
+    ...(typeof file.started_at === 'string' ? { startedAt: file.started_at } : {}),
+    ...(typeof file.ended_at === 'string' ? { endedAt: file.ended_at } : {}),
+    ...(record(file.limits) === undefined ? {} : { limits: file.limits }),
+  };
+}
+
+/** Sous-agents observés dans l'export : la délégation prouvée par la session, jamais la promesse. */
+function subagentsOf(file: Record<string, unknown> | undefined): EvidenceSubagent[] {
+  if (!Array.isArray(file?.subagents)) return [];
+  const subagents: EvidenceSubagent[] = [];
+  for (const value of file.subagents) {
+    const subagent = record(value);
+    if (!subagent) continue;
+    subagents.push({
+      ...(typeof subagent.agent_name === 'string' ? { agentName: subagent.agent_name } : {}),
+      ...(typeof subagent.session_id === 'string' ? { sessionId: subagent.session_id } : {}),
+      ...(typeof subagent.status === 'string' ? { status: subagent.status } : {}),
+      ...(subagent.journal_dir === undefined ? {} : { journalDir: subagent.journal_dir as string | null }),
+    });
+  }
+  return subagents;
 }
 
 /** Contenu JSON d'un fichier de preuve, ou `undefined` quand il est absent ou illisible. */
@@ -458,20 +549,38 @@ async function writeReviewEvidence(task: VibeAttemptTask, environment: VibeAttem
       axesSource: cycle.axesSource, adjudication: cycle.adjudication, reason: cycle.reason,
     })),
   };
-  await writeFile(reviewPath, JSON.stringify(evidence, null, 2), { mode: 0o600 });
+  await writeEvidenceFile(reviewPath, evidence);
   return reviewPath;
 }
 
+/**
+ * Sortie d'une tentative arrêtée avant la première session — configuration non publiée, capacité
+ * absente, profils revieweurs non installés : le journal de workflow est refermé comme pour une
+ * tentative qui a couru, pour qu'aucune tentative ne reste ouverte dans les preuves.
+ */
+async function unreached(environment: VibeAttemptEnvironment, result: PhaseResult): Promise<PhaseResult> {
+  await appendWorkflowEvent(environment.resultDirectory, { type: 'attempt_finished', exitCode: result.exitCode,
+    diagnostics: result.diagnostics });
+  return result;
+}
+
 /** Clôture la tentative : preuves de revue écrites, rapport lisible, diagnostics intacts. */
-async function finish(task: VibeAttemptTask, environment: VibeAttemptEnvironment, implementerSessionId: string,
-  cycles: ReviewCycle[], reports: string[], result: PhaseResult): Promise<PhaseResult> {
+async function finish(task: VibeAttemptTask, environment: VibeAttemptEnvironment, phases: PhaseEvidence[],
+  implementerSessionId: string, cycles: ReviewCycle[], reports: string[], result: PhaseResult): Promise<PhaseResult> {
   const reviewPath = await writeReviewEvidence(task, environment, implementerSessionId, cycles);
+  // La preuve de session est écrite sur tous les chemins de sortie, succès comme échec : c'est elle
+  // qui rend la tentative lisible sans relire ni le flux ni les journaux bruts.
+  const sessionPath = await writeSessionEvidence(environment.resultDirectory, { taskId: task.taskId,
+    attemptId: task.attemptId, implementerSessionId, phases });
+  await appendWorkflowEvent(environment.resultDirectory, { type: 'attempt_finished', taskId: task.taskId,
+    attemptId: task.attemptId, exitCode: result.exitCode, diagnostics: result.diagnostics });
   const summaries = cycles.map(cycle => `## Independent review cycle ${cycle.cycle}: ${cycle.adjudication}\n` +
     `${cycle.adjudication === 'rejected' ? `${cycle.reason ?? 'no reason given'}\n` : ''}` +
     `Axes observed (${cycle.axesSource ?? 'none'}): standards ${cycle.axes.standards ? 'ran' : 'unproven'}, ` +
     `spec ${cycle.axes.spec ? 'ran' : 'unproven'}.`);
   const evidence = [
-    `Vibe implementer session ${implementerSessionId}; exported evidence at ${path.join(environment.resultDirectory, 'vibe-output')}.`,
+    `Vibe implementer session ${implementerSessionId}; exported evidence at ${path.join(environment.resultDirectory, COLLECTED_OUTPUT)}.`,
+    `Observed sessions: ${sessionPath}`,
     reviewPath ? `Observed review results: ${reviewPath}` : '',
   ].filter(Boolean).join(' ');
   const report = [...reports, ...summaries, evidence].filter(Boolean).join('\n\n');
@@ -540,6 +649,39 @@ export function lastAssistantMessage(stream: string): string {
     if (text) final = text;
   }
   return final;
+}
+
+/** Texte assistant observé d'une phase : le flux quand il est consommé, sinon le journal de session. */
+async function observedMessage(directory: string, collected: PhaseOutcome): Promise<string> {
+  return lastAssistantMessage(collected.stream) || journalMessage(directory);
+}
+
+/**
+ * Dernier message assistant lu dans le journal de session : le point de reprise du tour
+ * (`session/generations/<génération>/checkpoint.json`) porte `turn.outcome.output[].text`. La
+ * génération courante est celle qu'annonce `session/CURRENT` ; à défaut, la dernière par ordre de
+ * nom. Un journal absent ou d'une autre forme rend une chaîne vide, jamais une erreur : c'est le
+ * repli documenté du flux, pas une seconde source de vérité.
+ */
+async function journalMessage(directory: string): Promise<string> {
+  const current = record(await json(path.join(directory, 'session', 'CURRENT')));
+  const announced = typeof current?.generation === 'string' ? [current.generation] : [];
+  const generations = path.join(directory, 'session', 'generations');
+  let present: string[] = [];
+  try {
+    present = (await readdir(generations)).sort().reverse();
+  } catch {
+    present = [];
+  }
+  for (const generation of [...announced, ...present]) {
+    const checkpoint = record(await json(path.join(generations, generation, 'checkpoint.json')));
+    const output = record(record(checkpoint?.turn)?.outcome)?.output;
+    const text = Array.isArray(output)
+      ? output.map(part => record(part)?.text).filter(value => typeof value === 'string').join('\n')
+      : typeof output === 'string' ? output : '';
+    if (text) return text;
+  }
+  return '';
 }
 
 /** Preuves privées : répertoires en 0700, fichiers en 0600, y compris le journal de session. */

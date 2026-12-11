@@ -3,7 +3,7 @@ import { appendFileSync } from 'node:fs';
 import { mkdir, writeFile, readFile, copyFile, readdir, rename } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import * as path from 'node:path';
-import { agentRuntimeUnavailable, createNodeSubprocessExecutor, type SubprocessExecutor, type SubprocessRequest, type SubprocessResult, type TaskAgentAdapter, type TaskDiagnostic, type TaskExecutor, type TaskExecutionRequest, type TaskExecutionResource, type TaskExecutionResult } from '@slopify/execution';
+import { agentRuntimeUnavailable, createEvidenceWriter, createNodeSubprocessExecutor, redactSecrets, type SubprocessExecutor, type SubprocessRequest, type SubprocessResult, type TaskAgentAdapter, type TaskDiagnostic, type TaskExecutor, type TaskExecutionRequest, type TaskExecutionResource, type TaskExecutionResult } from '@slopify/execution';
 import { GitOperations } from '@slopify/git';
 import type { TaskAgentContext } from '@slopify/execution';
 import { SbxPreflight } from './sbxPreflight.js';
@@ -51,20 +51,28 @@ export class DockerTaskExecutor implements TaskExecutor {
     const reportPath=path.join(request.resultDirectory,'report.md');
     const eventsPath=path.join(request.resultDirectory,'commands.jsonl');
     await Promise.all([stdoutPath,stderrPath,eventsPath].map(p=>writeFile(p,'',{mode:0o600})));
+    // Une tentative Vibe est rédigée au fil de l'eau, avant l'écriture : ses flux bruts et son
+    // journal de commandes sont écrits par Slopify, donc Vibe ne les rédige jamais. Les autres
+    // agents gardent leurs octets d'origine, faute de changement demandé pour eux.
+    const redact=request.agent==='vibe';
+    const stdoutWriter=createEvidenceWriter(stdoutPath,redact);
+    const stderrWriter=createEvidenceWriter(stderrPath,redact);
+    const logStream=(stream:'stdout'|'stderr',chunk:string)=>(stream==='stdout'?stdoutWriter:stderrWriter).write(chunk);
+    const logEvent=(event:Record<string,unknown>)=>appendFileSync(eventsPath,JSON.stringify(redact?redactSecrets(event):event)+'\n');
     let lease:WorkerLease|undefined;
     const logged:SubprocessExecutor=async subprocess=>{
 /** Coordonne cette étape du cycle de vie du pipeline, en préservant l'état durable et les erreurs observables. */
-      appendFileSync(eventsPath,JSON.stringify({type:'start',command:subprocess.command,args:subprocess.args,time:new Date().toISOString()})+'\n');
+      logEvent({type:'start',command:subprocess.command,args:subprocess.args,time:new Date().toISOString()});
       const seen={stdout:false,stderr:false};
       const runCommand=lease ? (command:SubprocessRequest)=>this.pool!.rewriteThroughWorker(lease!,command) : this.executor;
       const result=await runCommand({...subprocess,onOutput:(stream,chunk)=>{
-        seen[stream]=true;appendFileSync(stream==='stdout'?stdoutPath:stderrPath,chunk);
+        seen[stream]=true;logStream(stream,chunk);
         subprocess.onOutput?.(stream,chunk);
       }});
-      if(!seen.stdout)appendFileSync(stdoutPath,result.stdout);
-      if(!seen.stderr)appendFileSync(stderrPath,result.stderr);
+      if(!seen.stdout)stdoutWriter.write(result.stdout);
+      if(!seen.stderr)stderrWriter.write(result.stderr);
 /** Coordonne cette étape du cycle de vie du pipeline, en préservant l'état durable et les erreurs observables. */
-      appendFileSync(eventsPath,JSON.stringify({type:'end',exitCode:result.exitCode,time:new Date().toISOString()})+'\n');
+      logEvent({type:'end',exitCode:result.exitCode,time:new Date().toISOString()});
       return result;
     };
     const command=(args:string[])=>logged({command:'sbx',args,cwd:request.workspacePath,stdin:'ignore',signal:request.signal});
@@ -81,7 +89,7 @@ export class DockerTaskExecutor implements TaskExecutor {
       if(!adapter){
         const unavailable=agentRuntimeUnavailable(request.agent);
         diagnostics.push(unavailable);
-        appendFileSync(stderrPath,unavailable.message+'\n');
+        stderrWriter.write(unavailable.message+'\n');
         await writeFile(reportPath,'Execution failed: '+unavailable.message,{mode:0o600});
         return {exitCode:1,stdoutPath,stderrPath,reportPath,diagnostics};
       }
@@ -145,9 +153,13 @@ export class DockerTaskExecutor implements TaskExecutor {
       const message=error instanceof Error?error.message:String(error);
       diagnostics.push({code:request.signal?.aborted?'interrupted':'execution_failed',message});
 /** Coordonne cette étape du cycle de vie du pipeline, en préservant l'état durable et les erreurs observables. */
-      appendFileSync(stderrPath,message+'\n');
+      stderrWriter.write(message+'\n');
       await writeFile(reportPath,'Execution failed: '+message,{mode:0o600});
       return {exitCode:1,checkpoint,stdoutPath,stderrPath,reportPath,resource,diagnostics};
+    } finally {
+      // Les flux en attente sont vidés ici : la dernière ligne incomplète entre dans la preuve.
+      stdoutWriter.close();
+      stderrWriter.close();
     }
   }
 /** Termine cette étape du cycle de vie et libère les ressources qui lui appartiennent. */
@@ -155,7 +167,7 @@ export class DockerTaskExecutor implements TaskExecutor {
   async cleanup(resource:TaskExecutionResource):Promise<void> {
     if(resource.workerId && await this.pool?.cleanup(resource)) return;
     const result=await this.executor({command:'sbx',args:['rm','--force',resource.sandboxName],cwd:resource.diagnosticsDirectory??process.cwd(),stdin:'ignore'});
-    if(resource.diagnosticsDirectory)appendFileSync(path.join(resource.diagnosticsDirectory,'commands.jsonl'),JSON.stringify({type:'cleanup',args:['rm','--force',resource.sandboxName],exitCode:result.exitCode,stdout:result.stdout,stderr:result.stderr})+'\n');
+    if(resource.diagnosticsDirectory)appendFileSync(path.join(resource.diagnosticsDirectory,'commands.jsonl'),JSON.stringify(redactSecrets({type:'cleanup',args:['rm','--force',resource.sandboxName],exitCode:result.exitCode,stdout:result.stdout,stderr:result.stderr}))+'\n');
     if(result.exitCode!==0)throw new Error(result.stderr||'Sandbox cleanup failed.');
   }
 }

@@ -2,10 +2,14 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import * as path from 'node:path';
 import type { TaskAgentAdapter, TaskAgentContext } from '@slopify/execution';
 import { failure, lastAssistantMessage, restrictEvidence, REVIEW_AXES, runVibeAttempt, stoppedPhase, VIBE_CONFIG_FILE } from './attempt.js';
+import { redactEvidenceTree } from './evidence.js';
 import type { VibeAttemptEnvironment } from './attempt.js';
 
 export { IMPLEMENTER_PROMPT, REVIEW_AXES, REVIEWER_PROMPT, runVibeAttempt, stoppedPhase, restrictEvidence, TASK_PROMPT, VIBE_CONFIG_FILE } from './attempt.js';
 export type { PhaseOutcome, PhaseResult, ReviewAxis, VibeAttemptEnvironment, VibeAttemptTask, VibePaths } from './attempt.js';
+export { EVENTS_EVIDENCE, redactEvidenceTree, REVIEW_EVIDENCE, SESSION_EVIDENCE, writeEvidenceFile, writeSessionEvidence }
+  from './evidence.js';
+export type { EvidenceSubagent, PhaseEvidence } from './evidence.js';
 
 /** Image déclarative du worker Vibe ; `workers.image` de `.slopify/runtime.yaml` la remplace. */
 export const VIBE_IMAGE = 'docker.io/sbx/vibe-image:latest';
@@ -129,7 +133,13 @@ function sandboxEnvironment(context: TaskAgentContext): VibeAttemptEnvironment {
       const run = await context.command(['exec', '-w', context.containerWorkspacePath, context.sandboxName, 'vibe', ...args]);
       const collected = await context.command(['cp', `${context.sandboxName}:${CONTAINER_OUTPUT}/${name}`,
         path.join(context.resultDirectory, 'vibe-output', name)]);
-      if (collected.exitCode === 0) await restrictEvidence(path.join(context.resultDirectory, 'vibe-output', name));
+      if (collected.exitCode === 0) {
+        // La copie brute est transitoire : l'export et le journal sont rédigés puis rendus privés
+        // avant d'être lus, y compris quand la phase s'est arrêtée sur un plafond.
+        const evidence = path.join(context.resultDirectory, 'vibe-output', name);
+        await redactEvidenceTree(evidence);
+        await restrictEvidence(evidence);
+      }
       const message = lastAssistantMessage(run.stdout);
       if (run.exitCode !== 0) {
         // Un arrêt sur plafond garde son propre diagnostic, lu dans l'export collecté.

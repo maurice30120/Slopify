@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { mkdir, readFile, writeFile, rename, readdir } from 'node:fs/promises';
 import * as path from 'node:path';
-import { createNodeSubprocessExecutor, type SubprocessExecutor, type TaskDiagnostic, type TaskExecutor, type TaskExecutionRequest, type TaskExecutionResult, type TaskExecutionResource, type TaskAgent } from '@slopify/execution';
+import { createEvidenceWriter, createNodeSubprocessExecutor, redactSecrets, type SubprocessExecutor, type TaskDiagnostic, type TaskExecutor, type TaskExecutionRequest, type TaskExecutionResult, type TaskExecutionResource, type TaskAgent } from '@slopify/execution';
 import type { LocalAgentRunRequest, LocalAgentRunResult, LocalAgentRunner } from '@slopify/execution';
 export type { LocalAgentRunRequest, LocalAgentRunResult, LocalAgentRunner } from '@slopify/execution';
 import { readLocalProcessIdentity, inspectLocalProcessGroup, type LocalProcessIdentity } from './localProcessIdentity.js';
@@ -57,17 +57,27 @@ export class LocalTaskExecutor implements TaskExecutor {
     const reportPath = path.join(request.resultDirectory, 'report.md');
     const eventsPath = path.join(request.resultDirectory, 'commands.jsonl');
     await Promise.all([stdoutPath, stderrPath, eventsPath].map(p => writeFile(p, '', { mode: 0o600 })));
+    // Une tentative Vibe est rédigée au fil de l'eau, avant l'écriture : ses flux bruts et son
+    // journal de commandes sont écrits par Slopify, donc Vibe ne les rédige jamais. Les autres
+    // agents gardent leurs octets d'origine, faute de changement demandé pour eux.
+    const redact = request.agent === 'vibe';
+    const stdoutWriter = createEvidenceWriter(stdoutPath, redact);
+    const stderrWriter = createEvidenceWriter(stderrPath, redact);
+    const log = (stream: 'stdout' | 'stderr', chunk: string) =>
+      (stream === 'stdout' ? stdoutWriter : stderrWriter).write(chunk);
+    const logEvent = (event: Record<string, unknown>) =>
+      appendFileSync(eventsPath, JSON.stringify(redact ? redactSecrets(event) : event) + '\n');
     const logged: SubprocessExecutor = async subprocess => {
-      appendFileSync(eventsPath, JSON.stringify({ type: 'start', command: subprocess.command, args: subprocess.args, time: new Date().toISOString() }) + '\n');
+      logEvent({ type: 'start', command: subprocess.command, args: subprocess.args, time: new Date().toISOString() });
       const seen = { stdout: false, stderr: false };
       const result = await this.executor({ ...subprocess, onOutput: (stream, chunk) => {
         seen[stream] = true;
-        appendFileSync(stream === 'stdout' ? stdoutPath : stderrPath, chunk);
+        log(stream, chunk);
         subprocess.onOutput?.(stream, chunk);
       } });
-      if (!seen.stdout) appendFileSync(stdoutPath, result.stdout);
-      if (!seen.stderr) appendFileSync(stderrPath, result.stderr);
-      appendFileSync(eventsPath, JSON.stringify({ type: 'end', exitCode: result.exitCode, time: new Date().toISOString() }) + '\n');
+      if (!seen.stdout) stdoutWriter.write(result.stdout);
+      if (!seen.stderr) stderrWriter.write(result.stderr);
+      logEvent({ type: 'end', exitCode: result.exitCode, time: new Date().toISOString() });
       return result;
     };
     const diagnostics: TaskDiagnostic[] = [];
@@ -84,7 +94,9 @@ export class LocalTaskExecutor implements TaskExecutor {
     if (!localRuntime(request.agent)) {
       const diagnostic = agentRuntimeUnavailable(request.agent);
       diagnostics.push(diagnostic);
-      appendFileSync(stderrPath, diagnostic.message + '\n');
+      stderrWriter.write(diagnostic.message + '\n');
+      stderrWriter.close();
+      stdoutWriter.close();
       await writeFile(reportPath, 'Execution failed: ' + diagnostic.message, { mode: 0o600 });
       return { exitCode: 1, stdoutPath, stderrPath, reportPath, diagnostics };
     }
@@ -116,7 +128,7 @@ export class LocalTaskExecutor implements TaskExecutor {
       let streamed = { stdout: false, stderr: false };
       const stream = (target: 'stdout' | 'stderr', chunk: string) => {
         streamed[target] = true;
-        appendFileSync(target === 'stdout' ? stdoutPath : stderrPath, chunk);
+        log(target, chunk);
       };
       const onProcessSpawn = async (identity: LocalProcessIdentity) => {
         attemptIdentity = identity;
@@ -154,9 +166,13 @@ export class LocalTaskExecutor implements TaskExecutor {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       diagnostics.push({ code: request.signal?.aborted ? 'interrupted' : 'execution_failed', message });
-      appendFileSync(stderrPath, message + '\n');
+      stderrWriter.write(message + '\n');
       await writeFile(reportPath, 'Execution failed: ' + message, { mode: 0o600 });
       return { exitCode: 1, checkpoint, stdoutPath, stderrPath, reportPath, resource, diagnostics, ...(attemptIdentity ? { processIdentity: attemptIdentity } : {}) };
+    } finally {
+      // Les flux en attente sont vidés ici : la dernière ligne incomplète entre dans la preuve.
+      stdoutWriter.close();
+      stderrWriter.close();
     }
   }
 
@@ -168,7 +184,7 @@ export class LocalTaskExecutor implements TaskExecutor {
     const result = await this.executor({ command: 'git', args: ['-C', resource.worktreePath, 'rev-parse', '--git-dir'], cwd: resource.diagnosticsDirectory ?? process.cwd(), stdin: 'ignore' });
     if (result.exitCode !== 0) return;
     await this.executor({ command: 'rm', args: ['-rf', resource.worktreePath], cwd: resource.diagnosticsDirectory ?? process.cwd(), stdin: 'ignore' });
-    if (resource.diagnosticsDirectory) appendFileSync(path.join(resource.diagnosticsDirectory, 'commands.jsonl'), JSON.stringify({ type: 'cleanup', args: ['rm', '-rf', resource.worktreePath] }) + '\n');
+    if (resource.diagnosticsDirectory) appendFileSync(path.join(resource.diagnosticsDirectory, 'commands.jsonl'), JSON.stringify(redactSecrets({ type: 'cleanup', args: ['rm', '-rf', resource.worktreePath] })) + '\n');
   }
 }
 
