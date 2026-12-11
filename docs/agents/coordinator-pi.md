@@ -120,15 +120,9 @@ Pi construit un **fichier JSON unique** (`batch.json`) contenant :
       "dependsOn": ["task-add", "task-multiply"],
       "agent": "pi",
       "source": ".scratch/slopify-v2/issues/03-implementer-total.md"
-    },
-    {
-      "id": "task-verify",
-      "prompt": "/skill:code-review Effectue typechecking, suite complète et revue Standards/Spec depuis le commit de base du run.\n\nContexte: résultat intégré de toutes les tâches d'implémentation.",
-      "dependsOn": ["task-add", "task-multiply", "task-total"],
-      "agent": "pi",
-      "source": "batch.json"
     }
-  ]
+  ],
+  "validationCommands": ["npm run build", "npm test"]
 }
 ```
 
@@ -146,6 +140,7 @@ Pi construit un **fichier JSON unique** (`batch.json`) contenant :
 6. **`tasks[i].agent`** : `"pi"` ou `"codex"`. Le champ sélectionne le runner et peut hériter de `defaults.agent`. Les tâches Codex transmettent `model` avec `--model` et `effort` avec `-c model_reasoning_effort=...`; les champs de tâche remplacent les valeurs par défaut. Les tâches Pi utilisent le modèle configuré `zai-glm-5-3` et rejettent les surcharges `model` ou `effort` au niveau de la tâche.
 7. **`tasks[i].source`** : Référence d'origine **non vide** (fichier local ou URL d'issue)
 8. **`inputFiles`** (facultatif) : chemins des manifests et fichiers locaux lus par les tâches. Les déclarer ici permet à Slopify de vérifier qu'ils sont suivis dans le commit de base du run et donc présents dans les sandboxes.
+9. **`validationCommands`** (facultatif) : commandes de validation du projet, une par ligne. Slopify les fige dans l'état du run et les échoé dans `tasks status` et dans le rapport ; **aucun worker ne les exécute**, c'est Pi qui les lance à la clôture, sur la branche d'intégration (voir 6.4).
 
 ### 1.3 Validation par Pi avant soumission
 
@@ -167,27 +162,22 @@ Pi : "Le ticket task-total dépend de org/repo#44 qui n'est pas dans le lot appr
       Souhaitez-vous inclure cette dépendance ou reporter task-total ?"
 ```
 
-### 1.4 Tâche finale de vérification
+### 1.4 Pas de tâche de revue finale
 
-Le prompt exige les sorties réelles des validations et les résultats des deux reviewers. Il doit demander de signaler toute preuve de TDD ou de délégation manquante comme non vérifiée, sans la déduire des commits.
+Slopify **n'ajoute aucune tâche** au lot : le run contient exactement les tâches
+déclarées. La tâche de revue combinée qui dépendait de toutes les autres a été
+retirée par l'[ADR 0019](../adr/0019-no-final-review-task-in-the-batch.md) : elle
+payait deux fois la même revue, et rien ne garantissait qu'un worker juge mieux
+le résultat intégré que l'Agent Hôte.
 
-Pi **ajoute toujours** une tâche finale dépendant de **toutes** les tâches d'implémentation :
+La clôture est donc **le geste de Pi**, exécuté sur la branche d'intégration après
+le run : validation, revue de code, corrections, fermeture des tickets, dans cet
+ordre (voir 6.4). Les `validationCommands` déclarées par le lot sont échoées par
+`tasks status` et par le rapport pour que Pi sache exactement quoi lancer.
 
-```json
-{
-  "id": "task-final-verify",
-  "prompt": "/skill:code-review Effectue les vérifications suivantes sur le résultat intégré :\n\n1. Typechecking complet (npm run typecheck ou équivalent)\n2. Suite de tests complète (npm test)\n3. Revue Standards/Spec depuis le commit de base du run (${runBaseCommit})\n\nContexte : résultat combiné de toutes les tâches d'implémentation.\nSpécification : voir context/spec.md",
-  "dependsOn": ["task-add", "task-multiply", "task-total"],
-  "agent": "pi",
-  "source": "batch.json"
-}
-```
-
-Cette tâche :
-- Est une tâche **ordinaire** (pas de traitement spécial par Slopify)
-- **Bloque la réussite du run** si elle échoue
-- Utilise le skill `code-review` avec la baseline officielle
-- Reçoit le commit de base du run pour la comparaison
+Si une vérification finale reste nécessaire, Pi peut la déclarer **comme une tâche
+ordinaire** du lot, dépendante de toutes les autres, en assumant son coût : Slopify
+ne la génère jamais à sa place.
 
 ---
 
@@ -227,6 +217,7 @@ Slopify rejette le lot **avant toute exécution** si :
 | `invalid_dependencies` | `dependsOn` invalide | "Expected a list of nonempty task IDs." |
 | `invalid_agent` | Agent inconnu | "Agent must be pi or codex." |
 | `invalid_source` | Source vide | "Expected a nonempty file or issue reference." |
+| `invalid_validation_commands` / `invalid_validation_command` | `validationCommands` vide, non tableau, ou commande vide, multiligne ou contenant un octet NUL | Diagnostic sur `validationCommands` |
 | `invalid_input_files` / `invalid_input_file` / `duplicate_input_file` | Liste mal formée, chemin absolu/hors dépôt ou dupliqué, ou source qui n'est pas un fichier régulier (symlink, dossier, sous-module) | Diagnostic sur `inputFiles` |
 | `missing_input_file` | Fichier déclaré absent du commit de base | "Input file ... is not present in run base ...; commit it before launching the batch." |
 | `self_dependency` | Auto-dépendance | "Task \"X\" depends on itself." |
@@ -449,7 +440,9 @@ Si la vérification finale échoue :
 2. Pi **attend l'accord explicite** pour un nouveau lot
 3. Le nouveau lot :
    - Est basé sur la **branche d'intégration obtenue**
-   - Contient une **nouvelle tâche finale de vérification**
+   - Déclare ses propres `validationCommands`, échoées par `tasks status`
+   - Ne contient **aucune tâche de revue finale générée** : la revue de la correction
+     reste le geste de Pi à la clôture (voir 6.4)
    - Le lot initial **reste figé et auditable**
 
 **Exemple :**
@@ -495,7 +488,6 @@ Quand le run est terminé (`succeeded` ou `failed`), Pi présente :
 | task-add | pi | succeeded | 1 | b2c3d4e5 |
 | task-multiply | codex | succeeded | 1 | f6g7h8i9 |
 | task-total | pi | succeeded | 1 | j0k1l2m3 |
-| task-verify | pi | succeeded | 1 | a1b2c3d4 |
 
 ### Ressources
 - **Retenues:** Aucune (toutes réussies)
@@ -529,19 +521,40 @@ git diff dbb62124b..feature/slopify-550e8400...
 - Les fichiers non commités (dirty) **ne sont jamais inclus**
 - Les modifications locales **restent intactes**
 
-### 6.4 Clôture des tickets
+### 6.4 Clôture du lot par l'hôte
 
-Pi **ne clôture jamais automatiquement** les tickets. La clôture est **explicite** :
+Le run ne contient **aucune tâche de revue finale** : Slopify s'arrête quand les
+tâches déclarées sont intégrées, et la clôture est le geste de Pi. Elle suit
+toujours le même ordre, sur la branche d'intégration :
 
-```
-Pi : "Le run a réussi. Toutes les tâches sont intégrées dans 
-      feature/slopify-550e8400-e29b-41d4-a716-446655440000. 
-      Souhaitez-vous que je clôture les tickets T01-T04 dans le tracker ?"
+1. **Valider.** Lancer les `validationCommands` déclarées par le lot, à la racine
+   du dépôt, sur un checkout de la branche d'intégration. `tasks status` et le
+   rapport les échoent telles quelles : aucun worker ne les a exécutées, donc un
+   run `succeeded` ne prouve rien sur leur résultat. Sans commande déclarée, Pi
+   utilise les vérifications documentées par le dépôt.
+2. **Relire.** Passer le skill `code-review` sur le diff complet du run
+   (`runBaseCommit...integrationCommit`), les deux axes Standards et Spec. C'est
+   la revue indépendante du lot ; elle remplace celle que la tâche synthétique
+   exécutait autrefois.
+3. **Corriger.** Présenter les constats à l'utilisateur, puis corriger sur la
+   branche d'intégration — ou relancer un lot de correction basé sur elle (5.2)
+   si la correction dépasse le périmètre d'une reprise. Chaque correction repasse
+   les validations et la revue des points touchés.
+4. **Fermer.** Pi **ne clôture jamais automatiquement** les tickets : la clôture
+   est **explicite**, et vient après la validation et la revue.
+   
+   ```
+   Pi : "Le run a réussi : validations OK, revue Standards/Spec approuvée.
+         Branche intégrée : feature/slopify-550e8400-e29b-41d4-a716-446655440000.
+         Souhaitez-vous que je clôture les tickets T01-T04 dans le tracker ?"
+   
+   Utilisateur : "Oui, clôture les tickets."
+   
+   Pi : [Clôture les tickets selon les règles du tracker]
+   ```
 
-Utilisateur : "Oui, clôture les tickets."
-
-Pi : [Clôture les tickets selon les règles du tracker]
-```
+Un run `failed` ou `interrupted` ne se clôture pas : il se reprend (section 5),
+et la clôture repart de l'étape 1 une fois l'intégration complète.
 
 ---
 
@@ -593,15 +606,9 @@ Pi : "Vérification de la complétude... OK (3/3 user stories couvertes)"
       "dependsOn": ["task-add", "task-multiply"],
       "agent": "pi",
       "source": ".scratch/slopify-v2/issues/03-total.md"
-    },
-    {
-      "id": "task-verify",
-      "prompt": "/skill:code-review...",
-      "dependsOn": ["task-add", "task-multiply", "task-total"],
-      "agent": "pi",
-      "source": "batch.json"
     }
-  ]
+  ],
+  "validationCommands": ["npm run build", "npm test"]
 }
 ```
 
@@ -621,20 +628,19 @@ slopify tasks status 550e8400...  # status: running, 1 task completed, 1 task pe
 # Les deux prérequis intégrés : task-total démarre
 slopify tasks status 550e8400...  # status: running, 1 task running
 
-# task-total intégré : task-verify démarre
-slopify tasks status 550e8400...  # status: running, 1 task running
-
-# Fin : toutes les tâches réussissent
-slopify tasks status 550e8400...  # status: succeeded
+# Fin : les trois tâches déclarées réussissent, aucun worker ne rejoue de revue
+slopify tasks status 550e8400...  # status: succeeded, validationCommands échoées
 ```
 
-**Étape 6 : Pi présente le bilan**
+**Étape 6 : Pi présente le bilan et propose la clôture**
 ```
 Pi : "Run 550e8400 terminé avec succès. 
       Branche : feature/slopify-550e8400-e29b-41d4-a716-446655440000
-      Tâches : 4/4 réussies
-      Vérification finale : OK
-      Souhaitez-vous récupérer la branche ?"
+      Tâches : 3/3 réussies
+      Validation en cours : npm run build, npm test sur la branche d'intégration"
+Pi : [Lance les validationCommands, puis la revue code-review sur le diff complet]
+Pi : "Validations OK, revue approuvée. Souhaitez-vous récupérer la branche et 
+      que je clôture les tickets ?"
 ```
 
 ### 7.2 Exemple : Lot avec issue normalisée
@@ -821,7 +827,8 @@ La CLI expose uniquement les commandes `tasks`. `list`, `run <pipeline> <prompt>
 - [ ] Chaque prompt contient le texte complet du ticket + invocation du skill
 - [ ] Les interfaces de test approuvées sont incluses
 - [ ] Les fichiers d'entrée locaux sont déclarés dans `inputFiles`, présents au commit de base et couvrent toutes les partitions avec une provenance et une licence vérifiées
-- [ ] La tâche finale de vérification dépend de toutes les implémentations
+- [ ] Les `validationCommands` du projet sont déclarées dans le lot (validations échoées, exécutées à la clôture)
+- [ ] Aucune tâche de revue finale n'est attendue de Slopify : la clôture (validation, revue, correction, fermeture) est le geste de Pi
 - [ ] La spec et le batch sont figés avant lancement
 - [ ] Le dépôt hôte est préservé (branche de travail inchangée)
 - [ ] Les preuves sont conservées et accessibles
@@ -849,6 +856,7 @@ Slopify **fournit** :
 
 Pi **doit** :
 - Vérifier la complétude du lot avant soumission
+- Clôturer dans l'ordre validation, revue de code, corrections, fermeture des tickets
 - Bloquer sur les prérequis externes non résolus
 - Suivre le run et expliquer les échecs
 - Présenter les preuves et les limitations

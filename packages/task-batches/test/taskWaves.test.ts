@@ -91,7 +91,7 @@ async function fixture(t: { after(fn: () => Promise<void>): void }, tasks: Batch
       if (a.some(v => v.includes('npm root -g'))) return ok('/opt/pi/examples/extensions/subagent/index.ts\n');
       if (a.includes('sh') && a.some(v => v.includes('$HOME/.codex/sessions'))) return ok('/home/agent/.codex/sessions');
       if ((a.includes('codex') && a.includes('--json')) || (a.includes('pi') && a.includes('--print'))) {
-        const id = String(a.at(-1)).includes('code-review au diff complet') ? 'final-review' : a.at(-1)!;
+        const id = a.at(-1)!;
         launched.push(id);
         const exitCode = await agent(id, sandbox, request.signal);
         const stdout = a.includes('pi')
@@ -157,8 +157,8 @@ test('a completed checkpoint unlocks its descendant while an unrelated sibling k
   assert.equal(git(f.repo, 'rev-parse', 'HEAD'), f.head);
   assert.equal(git(f.repo, 'status', '--porcelain=v1'), f.dirty);
   assert.equal(await readFile(path.join(f.repo, 'base.txt'), 'utf8'), 'dirty user content');
-  assert.equal(f.sandboxes.size, 4); assert.equal(f.removed.length, 4);
-  assert.deepEqual(state.tasks.map(v => v.status), ['succeeded', 'succeeded', 'succeeded', 'succeeded']);
+  assert.equal(f.sandboxes.size, 3); assert.equal(f.removed.length, 3);
+  assert.deepEqual(state.tasks.map(v => v.status), ['succeeded', 'succeeded', 'succeeded']);
   for (const item of state.tasks) {
     assert.equal(item.attempts.length, 1);
     assert.ok(item.attempts[0].checkpoint?.commit);
@@ -179,10 +179,9 @@ test('a failed task blocks only its descendants while an independent later wave 
   });
   const state = await f.service.run(f.batchFile);
   assert.equal(state.status, 'failed');
-  assert.deepEqual(state.tasks.map(v => v.status), ['failed', 'succeeded', 'blocked', 'blocked', 'succeeded', 'blocked']);
+  assert.deepEqual(state.tasks.map(v => v.status), ['failed', 'succeeded', 'blocked', 'blocked', 'succeeded']);
   assert.deepEqual(state.tasks[2].blockedBy, ['failed']);
   assert.deepEqual(state.tasks[3].blockedBy, ['blocked']);
-  assert.deepEqual(state.tasks[5].blockedBy, ['failed', 'blocked', 'blocked-again']);
   assert.deepEqual([...f.launched].sort(), ['failed', 'good', 'good-child']);
   assert.equal(state.tasks[0].attempts.length, 1);
   assert.equal(state.tasks[0].attempts[0].resourceState, 'retained');
@@ -208,7 +207,7 @@ test('tasks admitted together share the same pinned base commit', { timeout: 150
   assert.equal(bases.get('b'), bases.get('c'));
 });
 
-test('final verification task depending on all implementation tasks fails and prevents global success', { timeout: 15000 }, async t => {
+test('a declared verification task depending on all implementation tasks fails and prevents global success', { timeout: 15000 }, async t => {
   const f = await fixture(t, [
     task('impl1', 'pi'),
     task('impl2', 'codex'),
@@ -226,7 +225,7 @@ test('final verification task depending on all implementation tasks fails and pr
   assert.equal(state.tasks[2].attempts.length, 1);
   assert.equal(state.tasks[0].attempts.length, 1);
   assert.equal(state.tasks[1].attempts.length, 1);
-  assert.equal(state.tasks[3].status, 'blocked');
+  assert.equal(state.tasks.length, 3, 'the run holds the three declared tasks and nothing else');
 });
 
 test('batch report exposes per-task status, commits, reports, blockers, and integration branch', { timeout: 15000 }, async t => {
@@ -326,7 +325,7 @@ for (const resume of [false, true]) {
         if (active === 10) tenStarted.release();
         await tenStarted.promise;
         if (id === ids[0]) await finishSlow.promise;
-      } else if (id !== 'final-review') {
+      } else {
         later++;
         if (later === 2) laterStarted.release();
       }
@@ -363,10 +362,9 @@ for (const resume of [false, true]) {
     assert.ok(f.updates.some(update => update.tasks.some(task => task.status === 'completed')), 'host sees results awaiting integration');
     assert.equal(f.updates.at(-1)!.status, 'succeeded');
     const work = state.tasks.filter(task => ids.includes(task.id));
-    const finalReview = state.tasks.at(-1)!;
-    assert.equal(finalReview.id, 'final-review');
-    assert.equal(finalReview.status, 'succeeded');
-    assert.equal(finalReview.attempts.length, 1);
+    const declared = tasks.map(task => task.id);
+    assert.deepEqual(state.tasks.map(task => task.id).sort(), [...declared].sort(),
+      'every task of the durable state is a declared batch task');
     for (const id of ids.slice(0, 10)) assert.equal(bases.get(id), firstBase);
     for (const item of work) {
       assert.equal(item.attempts.length, resume ? 2 : 1);
@@ -379,7 +377,7 @@ for (const resume of [false, true]) {
     const admitted = f.updates.flatMap(update => update.tasks.filter(item => ids.includes(item.id) && item.status === 'running').map(item => item.id));
     assert.deepEqual([...new Set(admitted)], ids, 'admission follows JSON order');
     if (resume) assert.equal(state.tasks[0].attempts.length, 1, 'successful seed never re-executes');
-    assert.equal(f.sandboxes.size, resume ? 26 : 13, 'each attempt has a distinct sandbox');
+    assert.equal(f.sandboxes.size, resume ? 25 : 12, 'each attempt has a distinct sandbox');
   });
 }
 
@@ -431,17 +429,15 @@ test('checkpoints ready together integrate serially in JSON order without rerunn
   git(f.repo, 'update-ref', `refs/heads/${produced.integrationBranch}`, f.head);
   produced.integrationCommit = f.head;
   produced.status = 'failed';
-  for (const item of produced.tasks.slice(0, 2)) {
+  for (const item of produced.tasks) {
     item.status = 'completed';
     delete item.attempts[0].integratedCommit;
   }
-  produced.tasks[2].status = 'pending';
-  produced.tasks[2].attempts = [];
   await writeFile(path.join(f.root, 'runs', produced.runId, 'state.json'), JSON.stringify(produced));
   f.launched.length = 0;
   const resumed = await f.service.resume(produced.runId);
   assert.equal(resumed.status, 'succeeded');
-  assert.deepEqual(f.launched, ['final-review']);
+  assert.deepEqual(f.launched, [], 'resume only integrates the durable checkpoints, no agent is replayed');
   const [first, second] = resumed.tasks;
   assert.equal(first.attempts[0].integratedCommit, first.attempts[0].checkpoint!.commit);
   assert.equal(git(f.repo, 'rev-parse', `${second.attempts[0].integratedCommit}^1`), first.attempts[0].integratedCommit);

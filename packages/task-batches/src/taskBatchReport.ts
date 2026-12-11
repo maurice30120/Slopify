@@ -83,8 +83,8 @@ export interface BatchReliabilityView {
   wallClockMs?: number;
   /** Cumulative execution time of the recorded attempts (each counted once, overlaps included); diagnostic only, never a threshold. */
   activeExecutionMs?: number;
-  /** Manifest accounting (#111): every declared task stays counted, including the generated final review. */
-  manifest: { batchTasks: number; finalReview: number; total: number; counted: number };
+  /** Manifest accounting (#111): every declared task stays counted; no synthetic final review is added. */
+  manifest: { tasks: number; counted: number };
 }
 
 /** A worker replaced during the batch counts every worker taken out of service before its creation. */
@@ -133,13 +133,12 @@ function reliabilityView(snapshot: TaskBatchSnapshot, counts: BatchTaskCounts,
 
 /**
  * Manifest accounting: the batch never shrinks its workload to look faster —
- * every task of the frozen manifest plus the generated final review stays
- * counted, and `counted` proves that no task status is hidden from the report.
+ * every task of the frozen manifest stays counted, and `counted` proves that no
+ * task status is hidden from the report. No final review task is generated.
  */
 function manifestView(snapshot: TaskBatchSnapshot, counts: BatchTaskCounts): BatchReliabilityView['manifest'] {
-  const finalReview = snapshot.tasks.filter(task => task.source === 'final-review').length;
   const counted = Object.values(counts).reduce((total, count) => total + count, 0);
-  return { batchTasks: snapshot.tasks.length - finalReview, finalReview, total: snapshot.tasks.length, counted };
+  return { tasks: snapshot.tasks.length, counted };
 }
 }
 
@@ -246,6 +245,17 @@ function formatCheckpointIntegrity(reliability: BatchReliabilityView): string[] 
 /** Plural forms stay readable for 0, 1 and many; one shared helper instead of repeated ternaries. */
 function plural(count: number, one: string, many: string): string {
   return count === 1 ? one : many;
+}
+
+/**
+ * Commandes de validation déclarées par le lot : échoées telles quelles pour
+ * l'Agent Hôte, qui exécute la clôture sur la branche d'intégration ; aucun
+ * worker ne les exécute (ADR 0019). Rien n'est rendu sans commande déclarée.
+ */
+function formatValidationCommands(validationCommands: string[] | undefined): string[] {
+  if (!validationCommands?.length) return [];
+  return ['Validation commands (declared by the batch, run by the host at closing, from the integration branch root):',
+    ...validationCommands.map(command => `  ${command}`)];
 }
 
 /** One rendered reliability line; plural forms stay readable for 0, 1 and many. */
@@ -506,9 +516,9 @@ export function formatTaskBatchReport(snapshot: TaskBatchSnapshot, storePath?: s
     ...(report.reliability.activeExecutionMs !== undefined
       ? [`Active execution: ${report.reliability.activeExecutionMs} ms across recorded attempts (diagnostic only; `
         + `no time threshold can fail the batch)`] : []),
-    `Manifest: ${report.reliability.manifest.batchTasks} manifest task${plural(report.reliability.manifest.batchTasks, '', 's')} `
-      + `+ ${report.reliability.manifest.finalReview} final review = ${report.reliability.manifest.total} task${plural(report.reliability.manifest.total, '', 's')}, `
+    `Manifest: ${report.reliability.manifest.tasks} task${plural(report.reliability.manifest.tasks, '', 's')}, `
       + `${report.reliability.manifest.counted} accounted; coverage is never hidden to look faster`,
+    ...formatValidationCommands(snapshot.validationCommands),
     `Integration branch: ${snapshot.integrationBranch}`,
     `Integration commit: ${snapshot.integrationCommit ?? snapshot.runBaseCommit}`,
     ...formatActivitySignalWindow(activitySignals ?? []),
