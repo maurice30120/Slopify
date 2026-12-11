@@ -1,7 +1,7 @@
 # Slopify V2
 
 Slopify reçoit une spec et un lot JSON préparés à l’extérieur, puis exécute les
-tâches avec Pi ou Codex, soit en Docker Sandboxes (mode `sandbox` par défaut),
+tâches avec Pi, Codex ou Vibe, soit en Docker Sandboxes (mode `sandbox` par défaut),
 soit directement sur la machine (mode `local`, sans Docker). Dès qu’une place se
 libère, la première tâche prête dans l’ordre du JSON démarre, avec au plus dix
 tâches actives. Chaque tâche garde sa base épinglée au démarrage. Les checkpoints
@@ -32,7 +32,7 @@ Voir les [sources du code et les précisions de lecture](docs/images/slopify/REA
 
 ## Installation et utilisation
 
-Prérequis communs : Node.js >= 22.19, npm, Git et agents Pi/Codex configurés.
+Prérequis communs : Node.js >= 22.19, npm, Git et agents Pi/Codex/Vibe configurés.
 Le mode `local` utilise leurs configurations natives et **ne nécessite pas Docker**.
 Le mode `sandbox` requiert Docker Sandboxes (`sbx`) et les skills officiels
 `implement`, `tdd`, `code-review` disponibles en lecture seule.
@@ -72,11 +72,21 @@ anciennes décisions exclusivement Docker/ACP.
 
 Le lot contient `specFile`, des `defaults` facultatifs et `tasks`. Init propose
 `agent: "codex"`, `model: "gpt-6-luna"`, `effort: "medium"` comme base ; l'Agent
-Host choisit les paramètres par tâche et peut les surcharger. `model` et `effort`
-s'appliquent aux tâches Codex, et Pi utilise sa configuration native.
-`agent` accepte aussi `vibe` : le manifeste l'accepte dès maintenant, mais aucun
-runtime Vibe n'existe encore, donc une telle tâche échoue à l'exécution avec le
-diagnostic `agent_runtime_unavailable` au lieu de partir sur un autre agent.
+Host choisit les paramètres par tâche et peut les surcharger. `agent` accepte
+`pi`, `codex` et `vibe` ; `model` et `effort` s'appliquent aux tâches Codex, et Pi
+utilise sa configuration native. Pour une tâche Vibe, `model` est un **alias Vibe**
+transmis en `--model` avec l'`effort` : un alias que Vibe ne connaît pas échoue
+explicitement (diagnostic `vibe_unknown_model`, qui nomme l'alias et la liste
+acceptée) au lieu de retomber en silence sur un autre modèle.
+
+**Périmètre de facturation.** Vibe exécute les tâches en mode `sandbox` comme en
+mode `local`, et puise dans l'allocation du forfait Mistral ; Pi et Codex restent
+facturés sur l'allocation API. Un lot mixte reste lisible : `tasks status` et le
+rapport nomment, pour chaque tâche, le runtime et le modèle qui ont servi.
+La clôture du lot — validation sur la branche d'intégration, `code-review`,
+corrections, fermeture des tickets — est le geste de l'Agent Host et jamais une
+tâche du lot ([ADR 0019](docs/adr/0019-no-final-review-task-in-the-batch.md)).
+
 Slopify valide tout le lot avant lancement et transmet les prompts sans réécrire
 les instructions de skills.
 Il conserve l’état durable, les rapports et la branche `feature/slopify-<run-id>`

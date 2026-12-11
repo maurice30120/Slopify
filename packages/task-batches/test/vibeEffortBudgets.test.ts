@@ -266,8 +266,11 @@ test('the effective model and reasoning level are read back from the export into
   assert.deepEqual(durable.tasks[0].attempts[0].agentSelection,
     { model: 'mistral-large-4-0', reasoningEffort: 'max', source: 'export' },
     'the run state names the selection, so it survives the process');
-  assert.match(formatTaskBatchReport(state), /Agent selection: mistral-large-4-0, reasoning max \(observed in the export\)/,
-    'the status and the final report name the same selection');
+  const text = formatTaskBatchReport(state);
+  assert.match(text, /vibe-work: succeeded \(runtime vibe, model mistral-large-4-0, effort low\)/,
+    'the report names the runtime and the model that served');
+  assert.match(text, /Agent selection: reasoning max \(observed in the export\)/,
+    'the level that served keeps its provenance, without repeating the model');
 });
 
 test('an export that proves no reasoning level names the requested one instead', async t => {

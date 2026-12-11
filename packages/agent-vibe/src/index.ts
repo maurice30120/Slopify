@@ -5,7 +5,7 @@ import { failure, lastAssistantMessage, restrictEvidence, REVIEW_AXES, runVibeAt
 import { redactEvidenceTree } from './evidence.js';
 import type { VibeAttemptEnvironment } from './attempt.js';
 
-export { IMPLEMENTER_PROMPT, REVIEW_AXES, REVIEWER_PROMPT, runVibeAttempt, stoppedPhase, restrictEvidence, TASK_PROMPT, VIBE_CONFIG_FILE } from './attempt.js';
+export { IMPLEMENTER_PROMPT, REVIEW_AXES, REVIEWER_PROMPT, runVibeAttempt, stoppedPhase, restrictEvidence, TASK_PROMPT, VIBE_CONFIG_FILE, VIBE_UNKNOWN_MODEL } from './attempt.js';
 export type { PhaseOutcome, PhaseResult, ReviewAxis, VibeAttemptEnvironment, VibeAttemptTask, VibePaths } from './attempt.js';
 export { EVENTS_EVIDENCE, redactEvidenceTree, REVIEW_EVIDENCE, SESSION_EVIDENCE, writeEvidenceFile, writeSessionEvidence }
   from './evidence.js';
@@ -42,7 +42,8 @@ export function createVibeTaskAdapter(): TaskAgentAdapter {
       // applique à chaque invocation, identiquement en sandbox et sur l'hôte (#211).
       return runVibeAttempt({ taskId: context.taskId, attemptId: context.attemptId, prompt: context.prompt,
         taskBaseCommit: context.taskBaseCommit, runBaseCommit: context.runBaseCommit,
-        ...(context.effort ? { effort: context.effort } : {}), ...(context.budgets ? { budgets: context.budgets } : {}) },
+        ...(context.model ? { model: context.model } : {}), ...(context.effort ? { effort: context.effort } : {}),
+        ...(context.budgets ? { budgets: context.budgets } : {}) },
       sandboxEnvironment(context));
     },
   };

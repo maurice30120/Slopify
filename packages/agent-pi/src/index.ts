@@ -72,9 +72,9 @@ export function createPiTaskAdapter(): TaskAgentAdapter {
         `Official skills and all their resources are mounted readonly at ${context.skillsStore}.`,
         `Follow implement with TDD at the approved public seams; commit when green. Skip the implement skill's final /code-review step: independent per-ticket Standards/Spec reviews are not required; the host runs one combined code review on the integration branch when it closes the batch.`,
         `If the ticket prompt itself delegates a review, run only that delegation.`,
-        `Give a delegated reviewer the chosen fixed point (task baseline for implementation, run baseline for a delegated review of the integrated work).`,
+        `Give a delegated reviewer the task baseline as its fixed point: it reviews this task's change, never a run-wide review.`,
         `Subagent delegation always carries the complete task parameter: single mode is {agent, task}, parallel mode is {tasks: [{agent, task}]}, chain mode is {chain: [{agent, task}]}. A call missing task is invalid and answers "Invalid parameters. Provide exactly one mode"; fix the call shape instead of repeating it.`,
-        `Delegated reviewer agents are named standards and spec; any other agent name is rejected as unknown. Delegating a review of the integrated work means one parallel call to both.`,
+        `Delegated reviewer agents are named standards and spec; any other agent name is rejected as unknown.`,
         `Actual execution stdout and stderr are streamed to ${evidenceDirectory}/stdout.log and ${evidenceDirectory}/stderr.log; commands at ${evidenceDirectory}/commands.jsonl. Keep them intact as evidence for the host closing review.`,
         `Read repository AGENTS.md and every applicable standard before implementation.`,
         `Report final validations honestly.`,
@@ -177,7 +177,7 @@ function reviewerRole(axis: 'standards' | 'spec', context: TaskAgentContext, off
     `Read AGENTS.md and every applicable repository instruction and standards source, including inherited references.\n` +
     `Shared official skill source: ${context.skillsStore}/code-review/SKILL.md; all its referenced resources are available in that readonly store.\n` +
     `Default diff: git diff ${context.taskBaseCommit}...HEAD; commits: git log ${context.taskBaseCommit}..HEAD --oneline.\n` +
-    `Run baseline is ${context.runBaseCommit}; if the delegated final review selects that baseline, use it instead.\n` +
+    `Task baseline is ${context.taskBaseCommit}; review the change against it, not against the run baseline ${context.runBaseCommit}.\n` +
     `Read the actual streamed execution traces at ${path.dirname(context.containerContextPath)}/stdout.log and ${path.dirname(context.containerContextPath)}/stderr.log, and observed commands at ${path.dirname(context.containerContextPath)}/commands.jsonl.\n` +
     `The task prompt is ${JSON.stringify(context.prompt)}. Do not mistake an agent declaration for observed process evidence.\n` +
     `Report missing evidence as unverified, rather than inferring TDD or successful commands from commits or a final diff.\n` +
